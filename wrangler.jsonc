@@ -16,8 +16,9 @@
     "run_worker_first": true,
     "not_found_handling": "single-page-application"
   },
-  // Only local data during development. Sites provisions its own database.
+  // Created with `wrangler d1 create r-coin`; the Worker builds its own schema
+  // on first use. Sites keeps its own separate database.
   "d1_databases": [
-    { "binding": "DB", "database_name": "web-app", "database_id": "00000000-0000-0000-0000-000000000000" }
+    { "binding": "DB", "database_name": "r-coin", "database_id": "d8ade6d3-e1dc-4b88-ab95-2428217e3ec5" }
   ]
 }
