@@ -1076,6 +1076,32 @@ a {
   flex: 0 0 6rem;
 }
 
+.rate-input {
+  display: flex;
+  gap: 0.35rem;
+}
+
+.rate-input .rate-symbol {
+  flex: 0 0 4rem;
+  width: 4rem;
+  padding-inline: 0.35rem;
+  text-align: center;
+}
+
+.rate-input .rate-amount {
+  flex: 1 1 6rem;
+  width: 6rem;
+}
+
+.rate-preview {
+  margin-bottom: 0.6rem;
+}
+
+.rate-problem {
+  color: var(--danger);
+  margin-bottom: 0.5rem;
+}
+
 @media (max-width: 820px) {
   .hero {
     grid-template-columns: 1fr;

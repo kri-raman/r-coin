@@ -73,6 +73,12 @@ function readRecurrence(value: unknown): Recurrence | null {
     ? (value as Recurrence)
     : null
 }
+/** A symbol, not a number: "$", "€", "kr". Digits belong in the amount. */
+function readCurrency(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const symbol = value.trim()
+  return /^[^\d\s]{1,3}$/.test(symbol) ? symbol : null
+}
 function readMultiplier(value: unknown): number | null {
   if (typeof value !== 'number' || !Number.isFinite(value)) return null
   const rounded = Math.round(value * 100) / 100
@@ -772,8 +778,9 @@ export function createApp(authenticate: Authenticate = currentUser) {
     const currency =
       body.currency === undefined || body.currency === null
         ? '$'
-        : readText(body.currency, 3)
-    if (currency === null) return bad(c, 'Use a short currency symbol.')
+        : readCurrency(body.currency)
+    if (currency === null)
+      return bad(c, 'Use a currency symbol like $ or € (up to 3 characters, no numbers).')
     const multiplier = readMultiplier(body.multiplier)
     if (multiplier === null)
       return bad(
@@ -815,8 +822,9 @@ export function createApp(authenticate: Authenticate = currentUser) {
     const label = body.label === undefined ? undefined : readText(body.label, 40)
     if (label === null) return bad(c, 'Give the rate a name of up to 40 characters.')
     const currency =
-      body.currency === undefined ? undefined : readText(body.currency, 3)
-    if (currency === null) return bad(c, 'Use a short currency symbol.')
+      body.currency === undefined ? undefined : readCurrency(body.currency)
+    if (currency === null)
+      return bad(c, 'Use a currency symbol like $ or € (up to 3 characters, no numbers).')
     const multiplier =
       body.multiplier === undefined ? undefined : readMultiplier(body.multiplier)
     if (multiplier === null)

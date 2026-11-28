@@ -1298,17 +1298,33 @@ function RateForm({
 }) {
   const [label, setLabel] = useState(rate?.label ?? '')
   const [currency, setCurrency] = useState(rate?.currency ?? '$')
-  const [multiplier, setMultiplier] = useState(String(rate?.multiplier ?? 1))
+  const [amount, setAmount] = useState(String(rate?.multiplier ?? 1))
   const [saving, setSaving] = useState(false)
+  const [problem, setProblem] = useState('')
+
+  const value = Number(amount.replace(',', '.'))
+  const valid = Number.isFinite(value) && value >= 0.01 && value <= 20
+  const symbol = currency.trim() || '$'
+  const cash = (coins: number) =>
+    valid ? `${symbol}${(coins * value).toFixed(2)}` : '—'
 
   async function submit(event: FormEvent) {
     event.preventDefault()
     if (!label.trim()) return
+    if (!valid) {
+      setProblem('Enter what one r-coin is worth in money, for example 0.50 or 2.')
+      return
+    }
+    if (!/^[^\d\s]{1,3}$/.test(symbol)) {
+      setProblem('The currency is a symbol like $ or € — the amount goes in the next box.')
+      return
+    }
+    setProblem('')
     setSaving(true)
     const ok = await send(
       rate ? `/api/app/rates/${rate.id}` : '/api/app/rates',
       rate ? 'PATCH' : 'POST',
-      { label, currency, multiplier: Number(multiplier) },
+      { label, currency: symbol, multiplier: value },
     )
     setSaving(false)
     if (ok) onClose()
@@ -1328,28 +1344,36 @@ function RateForm({
             autoFocus
           />
         </label>
-        <label className="field field-symbol">
-          <span>Currency</span>
-          <input
-            value={currency}
-            onChange={(event) => setCurrency(event.target.value)}
-            maxLength={3}
-            placeholder="$"
-          />
-        </label>
-        <label className="field field-coins">
-          <span>Per r-coin</span>
-          <input
-            type="number"
-            min={0.01}
-            max={20}
-            step={0.01}
-            value={multiplier}
-            onChange={(event) => setMultiplier(event.target.value)}
-            required
-          />
-        </label>
+        <div className="field">
+          <span>1 r-coin =</span>
+          <div className="rate-input">
+            <input
+              className="rate-symbol"
+              value={currency}
+              onChange={(event) => setCurrency(event.target.value)}
+              onFocus={(event) => event.currentTarget.select()}
+              maxLength={3}
+              aria-label="Currency symbol"
+              placeholder="$"
+            />
+            <input
+              className="rate-amount"
+              value={amount}
+              onChange={(event) => setAmount(event.target.value)}
+              onFocus={(event) => event.currentTarget.select()}
+              inputMode="decimal"
+              aria-label="Money one r-coin is worth"
+              placeholder="0.50"
+              required
+            />
+          </div>
+        </div>
       </div>
+      <p className="tiny muted rate-preview">
+        1 r-coin = {cash(1)} · 10 r-coins = {cash(10)} · 100 r-coins ={' '}
+        {cash(100)}
+      </p>
+      {problem ? <p className="tiny rate-problem">{problem}</p> : null}
       <div className="form-actions">
         <button type="button" className="btn btn-ghost" onClick={onClose}>
           Cancel

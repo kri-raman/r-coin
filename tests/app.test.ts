@@ -483,6 +483,31 @@ test('exchange rates convert r-coins and only one is in use at a time', async ()
   expect((await state('frank')).rates.map((rate) => rate.label)).not.toContain(
     'Vacation',
   )
+
+  // Half a currency unit per r-coin is an ordinary rate.
+  const half = await call('/api/app/rates', 'erin', 'POST', {
+    label: 'Half',
+    multiplier: 0.5,
+    currency: '$',
+  })
+  expect(half.status).toBe(200)
+  expect(
+    ((await half.json()) as { state: AppState }).state.rates.find(
+      (each) => each.label === 'Half',
+    )!.multiplier,
+  ).toBe(0.5)
+
+  // A currency is a symbol: "$2" belongs in the amount, not the symbol box.
+  for (const currency of ['$2', '1', 'US$1', '  '])
+    expect(
+      (
+        await call('/api/app/rates', 'erin', 'POST', {
+          label: 'Bad symbol',
+          multiplier: 2,
+          currency,
+        })
+      ).status,
+    ).toBe(400)
 })
 
 test('a timed chore needs a timer that has actually run', async () => {
