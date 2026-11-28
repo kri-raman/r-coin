@@ -1,0 +1,96 @@
+# r-coin
+
+A family chore board. Parents add kids, put chores on the board with their own
+r-coin value, and approve a job when it is really finished — only then are the
+coins paid into the kid's wallet. Coins are spent on rewards the parents decide,
+and a redemption is handed over (or declined) by a parent.
+
+Runs on Cloudflare Workers with a D1 database.
+
+## What it does
+
+- **Kids** — name and colour, with a wallet balance built from an append-only
+  coin ledger (never a mutable counter, so the total can always be explained).
+- **Chores** — title, optional note, a custom r-coin value per chore (1–500),
+  and either a specific kid or "anyone".
+- **Approval** — a chore marked done becomes a pending request. Approving it
+  writes the ledgers, declining it pays nothing. A request can only be settled
+  once.
+- **Rewards** — a shelf you fill with your own rewards and prices (1–5000
+  r-coins). A kid asks for one; approving it spends the coins, and it is
+  refused if the wallet no longer covers the price.
+- **Schedules** — a chore repeats daily, weekly, monthly, quarterly or yearly
+  (or is a one-off, or unlimited). Each kid can earn it once per period: the
+  board shows "Back in 3 days" until the next approval is allowed, and the
+  server refuses an early claim rather than trusting the button. A new board
+  starts loaded with starter chores covering every schedule.
+- **Timed chores** — a chore can carry a timer (1–240 minutes). The kid starts
+  it, watches it count down in the kid view, and only when it has run can the
+  chore be claimed. The start time lives in D1, so a reload or a closed tablet
+  does not cheat the clock, and the Worker refuses an early claim.
+- **Exchange rates** — named rates such as "Everyday" or "Vacation", each a
+  number of currency units per r-coin (1.00, 1.20, 0.10…). One is in use at a
+  time, and wallets, rewards and the kid view show the cash value at that rate.
+- **Kid view** — `#kid/<id>` is a full-screen board to hand to a child: their
+  balance, their jobs with a big "I did it!" button, the reward shelf, and their
+  own coin history.
+
+## Start and check
+
+```sh
+bun install
+bun run dev
+bun test
+bun run typecheck
+bun run build
+```
+
+Open the URL printed by Vite. The server binds to `0.0.0.0` for Cloud previews
+and runs the Worker with a local D1 database. With no auth configuration on a
+loopback origin, one clearly labelled local preview identity is used. This
+fallback never applies on a hosted origin or to incomplete sign-in config.
+
+## Where things live
+
+- `src/client/main.tsx` — the app shell, session handling and tabs.
+- `src/client/views.tsx` — board, reward shelf, kids and the kid view.
+- `src/client/ui.tsx` — avatars, r-coin chips, ledger list.
+- `src/client/style.css` — colours, type and spacing.
+- `src/worker/app.ts` — the private API, validation and authorization
+  (`/api/app/rates`, `/api/app/rates/:id/activate`, schedule checks).
+- `src/worker/auth.ts` — Sign in with Freebuff and the local preview identity.
+- `src/worker/db.ts` — the D1 schema, row mapping, schedule maths and the
+  one-shot state read (chores, runs, timers, rates).
+- `src/shared/types.ts` — API types shared by browser and server.
+
+Every row is scoped by the authenticated parent's `sub`. Mutations reject
+foreign origins, bind all SQL parameters, and answer with the whole family state
+so the UI can never drift from the database. Balances are `SUM(ledger.amount)`,
+so approving a chore and paying for a reward move through the same table.
+
+## Publish with Freebuff
+
+When publishing is requested, use the Publish button, or Sites tools:
+
+1. Create/inspect the site and target preview first.
+2. Enable Sign in with Freebuff using `sites_enable_auth`. For local login
+   testing, supply the dev server's loopback origin and use only the returned
+   development configuration locally. Never invent or reuse a client ID.
+3. Provision Sites database storage as `DB` using `sites_add_storage`.
+4. Build and deploy with `sites_deploy` and `deploy.json`. Sites injects the
+   reserved `FREEBUFF_CLIENT_ID`, `FREEBUFF_ISSUER` and `APP_ORIGIN` bindings.
+
+Read `node_modules/@freebuff/auth/AGENTS.md` before changing sign-in. Never
+derive the canonical origin from a request Host. Private routes authenticate
+every request, key records by `sub`, reject foreign-origin mutations and return
+private/no-store responses.
+
+## Verify before publishing
+
+`bun test` runs against a real local D1 database through Miniflare: it covers the
+approval payout, double-approval protection, redemption spending, overdraft
+refusal, two-family isolation, signed-out refusals, origin checks and validation.
+Test identities are injected into the app factory only; the shipped Worker always
+uses the SDK. Also test the built Worker in workerd with its assets/bindings, and
+after provisioning verify real sign-in, sign-out and two-account isolation in a
+browser.
