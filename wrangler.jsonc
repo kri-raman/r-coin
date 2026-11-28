@@ -3,8 +3,11 @@
   "name": "web-app",
   "main": "src/worker/index.ts",
   "compatibility_date": "2026-11-11",
+  // `directory` is required by a plain `wrangler deploy`; the Vite plugin
+  // replaces it with its own output path when it builds.
   "assets": {
     "binding": "ASSETS",
+    "directory": "./dist/client",
     "run_worker_first": true,
     "not_found_handling": "single-page-application"
   },
