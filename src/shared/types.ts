@@ -93,6 +93,8 @@ export type Redemption = {
 export type Goal = {
   id: string
   kidId: string
+  /** The shelf reward this goal stands for, so the kid can ask in one tap. */
+  rewardId: string | null
   title: string
   target: number
   createdAt: number
@@ -168,6 +170,16 @@ export type Session = {
 
 /** A kid's login handle, as shown to their parent. */
 export type KidLogin = { kidId: string; login: string }
+
+/** One passkey a parent has registered, as listed in Setup → Access. */
+export type PasskeySummary = {
+  id: string
+  label: string
+  createdAt: number
+  lastUsedAt: number | null
+  /** True when the authenticator syncs (iCloud, Google, a password manager). */
+  backedUp: boolean
+}
 
 /** One grown-up of this household, for the co-parent invite list. */
 export type ParentSummary = {

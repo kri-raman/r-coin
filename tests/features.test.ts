@@ -211,6 +211,68 @@ test('one goal per kid, and a break rests the chores', async () => {
   expect((await state(user)).goals).toHaveLength(0)
 })
 
+test('a goal pinned to a reward is asked for, then handed over once', async () => {
+  const user = 'goal-reward'
+  const kid = await newKid(user, 'Ola')
+  const chore = await newChore(user, kid.id, { coins: 30, recurrence: 'anytime' })
+  const shelf = (await (
+    await call('/api/app/rewards', user, 'POST', {
+      title: 'Cinema',
+      emoji: '🍿',
+      cost: 20,
+    })
+  ).json()) as { state: AppState }
+  const reward = shelf.state.rewards[0]!
+
+  const pinned = await call('/api/app/goals', user, 'POST', {
+    kidId: kid.id,
+    rewardId: reward.id,
+  })
+  expect(pinned.status).toBe(200)
+  const goal = (await state(user)).goals[0]!
+  expect(goal.rewardId).toBe(reward.id)
+  // The goal takes the shelf's own name and price, never the client's copy.
+  expect(goal.title).toBe('Cinema')
+  expect(goal.target).toBe(20)
+
+  const early = await call(`/api/app/rewards/${reward.id}/redeem`, user, 'POST', {
+    kidId: kid.id,
+  })
+  expect(early.status).toBe(400)
+
+  await earn(user, kid.id, chore.id)
+  const ask = await call(`/api/app/rewards/${reward.id}/redeem`, user, 'POST', {
+    kidId: kid.id,
+  })
+  expect(ask.status).toBe(200)
+  const waiting = (await state(user)).redemptions[0]!
+  expect(waiting.status).toBe('pending')
+  expect(waiting.rewardId).toBe(reward.id)
+
+  // A second tap on the same goal does not queue a second reward.
+  expect(
+    (
+      await call(`/api/app/rewards/${reward.id}/redeem`, user, 'POST', {
+        kidId: kid.id,
+      })
+    ).status,
+  ).toBe(400)
+
+  const handed = await call(
+    `/api/app/redemptions/${waiting.id}/decide`,
+    user,
+    'POST',
+    { approve: true },
+  )
+  expect(handed.status).toBe(200)
+  const after = await state(user)
+  // Answered requests leave the waiting queue, and the coins move exactly once.
+  expect(after.redemptions).toHaveLength(0)
+  expect(after.kids[0]!.balance).toBe(10)
+  expect(after.ledger.filter((entry) => entry.kind === 'spend')).toHaveLength(1)
+  expect(after.goals[0]!.rewardId).toBe(reward.id)
+})
+
 /* ------------------------------------------------------ undo + history */
 
 test('an approval can be undone by an entry, and the history exports', async () => {

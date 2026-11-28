@@ -1,4 +1,14 @@
 import { isSameOriginRequest } from '@freebuff/auth'
+import {
+  generateAuthenticationOptions,
+  generateRegistrationOptions,
+  verifyAuthenticationResponse,
+  verifyRegistrationResponse,
+} from '@simplewebauthn/server'
+import type {
+  AuthenticationResponseJSON,
+  RegistrationResponseJSON,
+} from '@simplewebauthn/server'
 import { Hono, type Context } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import {
@@ -41,6 +51,25 @@ import {
   type Authenticate,
   type Env,
 } from './auth'
+import {
+  CHALLENGE_MS,
+  PASSKEY_LIMIT,
+  RP_NAME,
+  challengeFromClientData,
+  consumeChallenge,
+  credentialTaken,
+  deletePasskey,
+  deletePasskeysForAccount,
+  fromBase64Url,
+  listPasskeys,
+  passkeyByCredential,
+  passkeyRows,
+  relyingParty,
+  saveChallenge,
+  savePasskey,
+  transportsOf,
+  utf8,
+} from './passkeys'
 import {
   balanceOf,
   bootstrap,
@@ -427,6 +456,331 @@ export function createApp(authenticate: Authenticate = currentUser) {
     return c.json({ user: { ...user, role: 'kid', unlocked: false } })
   })
 
+  // -------------------------------------------------------------- passkeys
+
+  const noDatabase = { error: 'This app is still being set up. Please try again later.' }
+  const passkeyRefused = {
+    error:
+      'That passkey could not be used. Try again, or sign in with your password.',
+  }
+  /** Trusted origin and RP ID from configuration, or null when unconfigured. */
+  const rp = (c: Context<AppContext>) => relyingParty(c.req.raw, c.env)
+  const rpProblem = {
+    error:
+      'Passkeys need this app to be served over HTTPS from its configured address.',
+  }
+  const ipGate = (c: Context<AppContext>) =>
+    `passkey-ip:${c.req.header('cf-connecting-ip') ?? 'local'}`
+  /** The credential a client claims, before any cryptography is checked. */
+  const readCredential = (
+    value: unknown,
+  ): { id: string; clientDataJSON: string } | null => {
+    if (!value || typeof value !== 'object') return null
+    const candidate = value as {
+      id?: unknown
+      response?: { clientDataJSON?: unknown }
+    }
+    if (typeof candidate.id !== 'string' || !candidate.id) return null
+    if (typeof candidate.response?.clientDataJSON !== 'string') return null
+    return { id: candidate.id, clientDataJSON: candidate.response.clientDataJSON }
+  }
+
+  /** A signed-in parent's passkeys. */
+  app.get('/api/auth/passkeys', async (c) => {
+    const db = c.env.DB
+    if (!db) return c.json(noDatabase, 503)
+    const user = await who(c)
+    if (!user) return c.json({ error: 'Sign in required.' }, 401)
+    if (user.role !== 'parent' || !user.accountId)
+      return c.json(notAllowed, 403)
+    return c.json({
+      passkeys: await listPasskeys(db, user.accountId),
+      relyingParty: rp(c),
+    })
+  })
+
+  /**
+   * Enrolling a passkey starts with the password: a passkey is a second way in
+   * to the same account, so only someone who can already sign in may add one.
+   */
+  app.post('/api/auth/passkey/register/start', async (c) => {
+    if (!sameOrigin(c)) return c.json({ error: 'Cross-origin request refused.' }, 403)
+    const db = c.env.DB
+    if (!db) return c.json(noDatabase, 503)
+    const user = await who(c)
+    if (!user) return c.json({ error: 'Sign in required.' }, 401)
+    if (user.role !== 'parent' || !user.accountId)
+      return c.json(notAllowed, 403)
+    const relying = rp(c)
+    if (!relying) return c.json(rpProblem, 503)
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['password']))
+      return bad(c, 'Confirm your password to add a passkey.')
+    const password = typeof body.password === 'string' ? body.password : ''
+    if (!password) return bad(c, 'Confirm your password to add a passkey.')
+    const gate = `passkey:${user.accountId}`
+    const until = await lockedUntil(db, gate)
+    if (until > Date.now()) return tooMany(c, until)
+    const account = await db
+      .prepare('SELECT * FROM accounts WHERE id = ?')
+      .bind(user.accountId)
+      .first<AccountRow>()
+    if (!account || account.disabled)
+      return c.json({ error: 'Sign in required.' }, 401)
+    if (!(await verifySecret(password, account.password_hash))) {
+      await noteFailure(db, gate)
+      return c.json({ error: 'That password does not match.' }, 401)
+    }
+    await clearFailures(db, gate)
+    await ensureSchema(db)
+    const existing = await passkeyRows(db, account.id)
+    if (existing.length >= PASSKEY_LIMIT)
+      return bad(
+        c,
+        `An account can hold ${PASSKEY_LIMIT} passkeys. Remove one first.`,
+      )
+    const options = await generateRegistrationOptions({
+      rpName: RP_NAME,
+      rpID: relying.rpID,
+      userID: utf8(account.id),
+      userName: account.login,
+      userDisplayName: account.name,
+      timeout: CHALLENGE_MS,
+      attestationType: 'none',
+      excludeCredentials: existing.map((row) => ({
+        id: row.credential_id,
+        transports: transportsOf(row.transports),
+      })),
+      authenticatorSelection: {
+        residentKey: 'preferred',
+        userVerification: 'required',
+      },
+    })
+    await saveChallenge(db, {
+      challenge: options.challenge,
+      accountId: account.id,
+      kind: 'register',
+    })
+    return c.json({ options })
+  })
+
+  app.post('/api/auth/passkey/register/finish', async (c) => {
+    if (!sameOrigin(c)) return c.json({ error: 'Cross-origin request refused.' }, 403)
+    const db = c.env.DB
+    if (!db) return c.json(noDatabase, 503)
+    const user = await who(c)
+    if (!user) return c.json({ error: 'Sign in required.' }, 401)
+    if (user.role !== 'parent' || !user.accountId)
+      return c.json(notAllowed, 403)
+    const relying = rp(c)
+    if (!relying) return c.json(rpProblem, 503)
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['response', 'label']))
+      return bad(c, 'Send the passkey the device made.')
+    const credential = readCredential(body.response)
+    if (!credential) return bad(c, 'Send the passkey the device made.')
+    const label = readText(body.label, 40) || 'Passkey'
+    const challenge = challengeFromClientData(credential.clientDataJSON)
+    // Spend the challenge before verifying, so a replay cannot be verified twice.
+    if (
+      !challenge ||
+      !(await consumeChallenge(db, {
+        challenge,
+        accountId: user.accountId,
+        kind: 'register',
+      }))
+    )
+      return c.json(
+        { error: 'That passkey attempt expired. Start again.' },
+        400,
+      )
+    let verification
+    try {
+      verification = await verifyRegistrationResponse({
+        response: body.response as RegistrationResponseJSON,
+        expectedChallenge: challenge,
+        expectedOrigin: relying.origin,
+        expectedRPID: relying.rpID,
+        requireUserVerification: true,
+      })
+    } catch {
+      return c.json(passkeyRefused, 400)
+    }
+    if (!verification.verified || !verification.registrationInfo)
+      return c.json(passkeyRefused, 400)
+    const { credential: stored, credentialDeviceType, credentialBackedUp } =
+      verification.registrationInfo
+    if (await credentialTaken(db, stored.id))
+      return bad(c, 'That passkey is already registered here.')
+    await savePasskey(db, {
+      accountId: user.accountId,
+      credential: stored,
+      label,
+      deviceType: credentialDeviceType,
+      backedUp: Boolean(credentialBackedUp),
+    })
+    return c.json({ passkeys: await listPasskeys(db, user.accountId) })
+  })
+
+  /** Sign-in discovery needs no account: the authenticator names the credential. */
+  app.post('/api/auth/passkey/login/start', async (c) => {
+    if (!sameOrigin(c)) return c.json({ error: 'Cross-origin request refused.' }, 403)
+    const db = c.env.DB
+    if (!db) return c.json(noDatabase, 503)
+    const relying = rp(c)
+    if (!relying) return c.json(rpProblem, 503)
+    const gate = ipGate(c)
+    const until = await lockedUntil(db, gate)
+    if (until > Date.now()) return tooMany(c, until)
+    await ensureSchema(db)
+    const options = await generateAuthenticationOptions({
+      rpID: relying.rpID,
+      timeout: CHALLENGE_MS,
+      userVerification: 'required',
+    })
+    await saveChallenge(db, {
+      challenge: options.challenge,
+      accountId: null,
+      kind: 'login',
+    })
+    return c.json({ options })
+  })
+
+  app.post('/api/auth/passkey/login/finish', async (c) => {
+    if (!sameOrigin(c)) return c.json({ error: 'Cross-origin request refused.' }, 403)
+    const db = c.env.DB
+    if (!db) return c.json(noDatabase, 503)
+    const relying = rp(c)
+    if (!relying) return c.json(rpProblem, 503)
+    const gate = ipGate(c)
+    const until = await lockedUntil(db, gate)
+    if (until > Date.now()) return tooMany(c, until)
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['response']))
+      return c.json(passkeyRefused, 400)
+    const claimed = readCredential(body.response)
+    if (!claimed) {
+      await noteFailure(db, gate)
+      return c.json(passkeyRefused, 400)
+    }
+    const row = await passkeyByCredential(db, claimed.id)
+    const challenge = challengeFromClientData(claimed.clientDataJSON)
+    // An unknown credential and a bad challenge look the same from outside.
+    if (
+      !row ||
+      !challenge ||
+      !(await consumeChallenge(db, {
+        challenge,
+        // Sign-in challenges are issued before the account is known; the
+        // credential lookup above is what binds this request to an account.
+        accountId: null,
+        kind: 'login',
+      }))
+    ) {
+      await noteFailure(db, gate)
+      return c.json(passkeyRefused, 400)
+    }
+    const account = await db
+      .prepare('SELECT * FROM accounts WHERE id = ?')
+      .bind(row.account_id)
+      .first<AccountRow>()
+    if (!account || account.disabled) {
+      await noteFailure(db, gate)
+      return c.json(passkeyRefused, 400)
+    }
+    const publicKey = fromBase64Url(row.public_key)
+    if (!publicKey) return c.json(passkeyRefused, 400)
+    let verification
+    try {
+      verification = await verifyAuthenticationResponse({
+        response: body.response as AuthenticationResponseJSON,
+        expectedChallenge: challenge,
+        expectedOrigin: relying.origin,
+        expectedRPID: relying.rpID,
+        requireUserVerification: true,
+        credential: {
+          id: row.credential_id,
+          publicKey,
+          counter: Number(row.counter) || 0,
+          transports: transportsOf(row.transports),
+        },
+      })
+    } catch {
+      await noteFailure(db, gate)
+      return c.json(passkeyRefused, 400)
+    }
+    if (!verification.verified) {
+      await noteFailure(db, gate)
+      return c.json(passkeyRefused, 400)
+    }
+    await clearFailures(db, gate)
+    const now = Date.now()
+    await db.batch([
+      db
+        .prepare(
+          'UPDATE passkeys SET counter = ?, last_used_at = ? WHERE id = ?',
+        )
+        .bind(
+          verification.authenticationInfo.newCounter,
+          now,
+          row.id,
+        ),
+      db
+        .prepare('UPDATE accounts SET last_login_at = ? WHERE id = ?')
+        .bind(now, account.id),
+    ])
+    const token = await createSession(db, {
+      accountId: account.id,
+      householdId: account.household_id,
+      role: account.role,
+      kidId: account.kid_id,
+    })
+    c.header('Set-Cookie', sessionCookie(token, secure(c)))
+    return c.json({
+      user: resolve({
+        sub: account.household_id ?? account.id,
+        name: account.name,
+        role: account.role,
+        kidId: account.kid_id,
+        login: account.login,
+        mustReset: Boolean(account.must_reset),
+        accountId: account.id,
+        sessionId: await hashToken(token),
+      }),
+    })
+  })
+
+  /** Removing a passkey needs the password, so a borrowed device cannot drop one. */
+  app.delete('/api/auth/passkeys/:id', async (c) => {
+    if (!sameOrigin(c)) return c.json({ error: 'Cross-origin request refused.' }, 403)
+    const db = c.env.DB
+    if (!db) return c.json(noDatabase, 503)
+    const user = await who(c)
+    if (!user) return c.json({ error: 'Sign in required.' }, 401)
+    if (user.role !== 'parent' || !user.accountId)
+      return c.json(notAllowed, 403)
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['password']))
+      return bad(c, 'Confirm your password to remove a passkey.')
+    const password = typeof body.password === 'string' ? body.password : ''
+    const gate = `passkey:${user.accountId}`
+    const until = await lockedUntil(db, gate)
+    if (until > Date.now()) return tooMany(c, until)
+    const account = await db
+      .prepare('SELECT * FROM accounts WHERE id = ?')
+      .bind(user.accountId)
+      .first<AccountRow>()
+    if (!account) return c.json({ error: 'Sign in required.' }, 401)
+    if (!(await verifySecret(password, account.password_hash))) {
+      await noteFailure(db, gate)
+      return c.json({ error: 'That password does not match.' }, 401)
+    }
+    if (!(await deletePasskey(db, account.id, c.req.param('id'))))
+      return c.json({ error: 'That passkey is already gone.' }, 404)
+    await clearFailures(db, gate)
+    return c.json({ passkeys: await listPasskeys(db, account.id) })
+  })
+
   app.use('/api/app/*', async (c, next) => {
     const user = await who(c)
     if (!user) return c.json({ error: 'Sign in required.' }, 401)
@@ -725,7 +1079,13 @@ export function createApp(authenticate: Authenticate = currentUser) {
       .prepare('UPDATE accounts SET disabled = ? WHERE id = ?')
       .bind(body.disabled ? 1 : 0, account.id)
       .run()
-    if (body.disabled) await deleteSessionsForAccount(db, account.id)
+    if (body.disabled) {
+      // Recovery policy: disabling an account is a lockout, so it drops sessions
+      // and passkeys. A reset keeps passkeys and only revokes sessions, because
+      // a forgotten password should not cost the parent their enrolled device.
+      await deletePasskeysForAccount(db, account.id)
+      await deleteSessionsForAccount(db, account.id)
+    }
     return c.json({ households: await households(db) })
   })
 
@@ -1661,30 +2021,59 @@ export function createApp(authenticate: Authenticate = currentUser) {
   /** One goal at a time: setting a new one replaces the last. */
   app.post('/api/app/goals', async (c) => {
     const body = readBody(await c.req.json().catch(() => null))
-    if (!body || !onlyKeys(body, ['kidId', 'title', 'target']))
+    if (!body || !onlyKeys(body, ['kidId', 'title', 'target', 'rewardId']))
       return bad(c, 'Say who is saving, for what, and how much it costs.')
     const kidId = readId(body.kidId)
     if (!kidId) return bad(c, 'Say which kid is saving.')
     if (!canTouchKid(c.get('user'), kidId)) return c.json(NOT_YOURS, 403)
-    const title = readText(body.title, 60)
-    if (!title) return bad(c, 'A goal name needs 1 to 60 characters.')
-    const target = readInt(body.target, 1, MAX_COST)
-    if (target === null)
-      return bad(c, `Set the goal between 1 and ${MAX_COST} r-coins.`)
     const db = c.get('db')
     const owner = c.get('user').sub
     if (!(await ownsKid(db, owner, kidId)))
       return bad(c, 'That kid could not be found.')
+    let rewardId: string | null = null
+    if (body.rewardId !== undefined && body.rewardId !== null) {
+      rewardId = readId(body.rewardId)
+      if (!rewardId) return bad(c, 'That reward could not be found.')
+    }
+    let title: string
+    let target: number
+    if (rewardId) {
+      // A goal pinned to a reward takes that reward's own name and price, so the
+      // goal on the kid's board can never disagree with the shelf.
+      const reward = await db
+        .prepare('SELECT title, cost FROM rewards WHERE id = ? AND owner_sub = ?')
+        .bind(rewardId, owner)
+        .first<{ title: string; cost: number }>()
+      if (!reward) return c.json({ error: 'Reward not found.' }, 404)
+      title = reward.title
+      target = reward.cost
+    } else {
+      const named = readText(body.title, 60)
+      if (!named) return bad(c, 'A goal name needs 1 to 60 characters.')
+      const amount = readInt(body.target, 1, MAX_COST)
+      if (amount === null)
+        return bad(c, `Set the goal between 1 and ${MAX_COST} r-coins.`)
+      title = named
+      target = amount
+    }
     await db.batch([
       db
         .prepare('DELETE FROM goals WHERE owner_sub = ? AND kid_id = ?')
         .bind(owner, kidId),
       db
         .prepare(
-          `INSERT INTO goals (id, owner_sub, kid_id, title, target, created_at, done_at)
-          VALUES (?, ?, ?, ?, ?, ?, NULL)`,
+          `INSERT INTO goals (id, owner_sub, kid_id, reward_id, title, target, created_at, done_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
         )
-        .bind(crypto.randomUUID(), owner, kidId, title, target, Date.now()),
+        .bind(
+          crypto.randomUUID(),
+          owner,
+          kidId,
+          rewardId,
+          title,
+          target,
+          Date.now(),
+        ),
     ])
     return fresh(c)
   })

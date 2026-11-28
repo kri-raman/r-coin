@@ -36,7 +36,10 @@ Runs on Cloudflare Workers with a D1 database.
   own coin history.
 - **Saving goals** — each kid can pin one thing they are saving for; the board
   shows a progress bar against their wallet. A kid picks a reward from the
-  shelf, a parent can type any target.
+  shelf, a parent can type any target. A goal picked from the shelf remembers
+  that reward, so once the wallet covers it the goal grows an **Ask for it**
+  button: the request lands on the parent's approvals list, notifies them, and
+  their "Hand it over" is the acknowledgement that spends the coins.
 - **Streaks and breaks** — the kid board counts days in a row with an approval,
   and a parent can pause a kid's chores for a week (a holiday should not break
   the streak or pile up overdue jobs).
@@ -89,6 +92,64 @@ Secure over HTTPS. Five wrong tries lock a login or PIN for 15 minutes, changing
 a password signs every other device out, and a kid's card and PIN are always
 re-checked in the Worker, never in the page.
 
+## Passkeys
+
+A parent can add a passkey — Face ID, Touch ID, Windows Hello, or a phone's
+screen lock — and sign in with it instead of typing. Everything here is additive:
+the password always still works, and the kid→parent PIN boundary is untouched.
+
+- **Enrolment** is in **Setup → Access → Passkeys**, and starts with the parent's
+  password. A passkey is another way into the same account, so only someone who
+  can already sign in may add one. Each passkey has a device label and a Remove
+  button, which also asks for the password.
+- **The server stores public keys only** (`credential_id`, `public_key`, sign
+  counter, transports, label, backup flag) in `passkeys`. Private keys never
+  leave the authenticator.
+- **Challenges** live in `webauthn_challenges`, are bound to their purpose
+  (`register` or `login`), expire after five minutes, and are spent with a
+  single conditional `UPDATE`, so a replay cannot be verified twice.
+- **Verification** runs in the Worker via `@simplewebauthn/server`, which is
+  exercised under workerd by the test suite, not only in Node. Registration and
+  sign-in both check the challenge, the expected origin, the relying-party ID,
+  the credential's account and a required user-verification flag.
+- **Failure is deliberately vague**: unknown credentials, a wrong origin, a
+  missing user-verification flag and a bad signature all answer with the same
+  message, and repeated failures are throttled per client address.
+- **Sessions**: a successful passkey sign-in issues an ordinary session through
+  the existing `createSession` / `sessionCookie` helpers, so unlocking with the
+  parent PIN, sign-out and revocation all behave exactly as they do for passwords.
+
+### Relying-party ID and HTTPS
+
+A passkey is bound to one origin. This app takes that origin from `APP_ORIGIN`
+(and the relying-party ID from its hostname) — never from a request `Host`
+header — and refuses to run the flow at all when the configured origin is not
+HTTPS. A loopback dev server may use its own origin, which is what makes testing
+on `127.0.0.1` work. Consequences worth knowing:
+
+- Moving the app to a different hostname invalidates existing passkeys. The
+  password still gets the parent in, and they can enrol again.
+- `http://` addresses other than loopback cannot use passkeys at all; the UI says
+  so rather than failing silently.
+- Sub-domains do not share passkeys with their parent domain here, because the
+  relying-party ID is exactly the configured hostname.
+
+### Recovery policy
+
+This is a deliberate split, not a side effect:
+
+| Action | Sessions | Passkeys |
+| --- | --- | --- |
+| Parent changes their password | other devices signed out | kept |
+| Admin resets a forgotten password | all signed out | **kept** — a forgotten password should not cost the parent their enrolled device |
+| Admin disables the account | all signed out | **removed** — a lockout must not keep a key that can sign in |
+| Parent removes a passkey | untouched | that one is deleted |
+| Parent loses a device | password sign-in, then remove it | the lost one is deleted |
+
+So the shortest way back in is always the password; if that is gone too, the
+admin resets it, and the passkey still works afterwards. If the *device* is gone,
+the passkey can be removed once the parent is back in.
+
 ## Start and check
 
 ```sh
@@ -121,8 +182,10 @@ fallback never applies on a hosted origin or to incomplete sign-in config.
   preview identity.
 - `src/worker/accounts.ts` — bcrypt hashing, password and PIN rules, sessions,
   login throttling and the cookie helpers.
-- `src/worker/db.ts` — the D1 schema, row mapping, schedule maths and the
-  one-shot state read (chores, runs, timers, rates).
+- `src/worker/passkeys.ts` — relying-party/origin resolution, challenge storage
+  and spending, and passkey rows (public keys only).
+- `src/worker/db.ts` — the versioned D1 migrations, row mapping, schedule maths
+  and the one-shot state read (chores, runs, timers, rates).
 - `src/shared/types.ts` — API types shared by browser and server.
 
 Every row is scoped by the household of the signed-in account. Mutations reject
@@ -156,6 +219,10 @@ approval payout, double-approval protection, redemption spending, overdraft
 refusal, two-family isolation, signed-out refusals, origin checks and validation,
 plus the house clock, goals and breaks, undo/history/CSV, reward limits, photo
 proof and co-parent invites.
+`tests/passkeys.test.ts` drives WebAuthn with a software authenticator that makes
+real P-256 keys, so enrolment, sign-in, replay, expiry, wrong-origin,
+missing-user-verification, unknown-credential, password-gated removal, disable
+and reset behaviour, and the migration versions are all exercised inside workerd.
 Test identities are injected into the app factory only; the shipped Worker always
 uses the SDK. Also test the built Worker in workerd with its assets/bindings, and
 after provisioning verify real sign-in, sign-out and two-account isolation in a

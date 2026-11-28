@@ -1,3 +1,7 @@
+import {
+  browserSupportsWebAuthn,
+  startAuthentication,
+} from '@simplewebauthn/browser'
 import { useEffect, useState, type FormEvent } from 'react'
 import type {
   AppState,
@@ -33,6 +37,7 @@ import {
   GoalTile,
   HouseClockTab,
   LedgerTile,
+  PasskeyPanel,
   RecentPayouts,
   shrinkPhoto,
   StreakChip,
@@ -1209,6 +1214,9 @@ function AccessTab({ state }: { state: AppState }) {
           call('/api/app/pin', 'POST', { pin, current }, 'The parent PIN is saved.')
         }
       />
+
+      <h3 className="foot-h">Passkeys</h3>
+      <PasskeyPanel />
     </div>
   )
 }
@@ -1350,6 +1358,57 @@ export function SignIn({
   const [password, setPassword] = useState('')
   const [problem, setProblem] = useState('')
   const [busy, setBusy] = useState(false)
+  const [passkeyBusy, setPasskeyBusy] = useState(false)
+  const canPasskey = browserSupportsWebAuthn()
+
+  /** Password stays the fallback: this only adds a faster second way in. */
+  async function usePasskey() {
+    setProblem('')
+    setPasskeyBusy(true)
+    try {
+      const start = await fetch('/api/auth/passkey/login/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      })
+      const offered = (await start.json().catch(() => ({}))) as {
+        options?: unknown
+        error?: string
+      }
+      if (!start.ok || !offered.options) {
+        setProblem(offered.error ?? 'Passkey sign-in is not available here.')
+        return
+      }
+      const response = await startAuthentication({
+        optionsJSON: offered.options as never,
+      })
+      const finish = await fetch('/api/auth/passkey/login/finish', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ response }),
+      })
+      const payload = (await finish.json().catch(() => ({}))) as {
+        user?: SessionUser
+        error?: string
+      }
+      if (!finish.ok || !payload.user) {
+        setProblem(
+          payload.error ??
+            'That passkey could not be used. Sign in with your password instead.',
+        )
+        return
+      }
+      onSignIn(payload.user)
+    } catch (error) {
+      const name = error instanceof Error ? error.name : ''
+      setProblem(
+        name === 'NotAllowedError'
+          ? 'No passkey was used. Try again, or sign in with your password.'
+          : 'This device could not use a passkey. Sign in with your password.',
+      )
+    } finally {
+      setPasskeyBusy(false)
+    }
+  }
 
   async function submit(event: FormEvent) {
     event.preventDefault()
@@ -1416,6 +1475,21 @@ export function SignIn({
         <button className="btn" disabled={busy || !login || !password}>
           {busy ? 'Signing in…' : 'Sign in'}
         </button>
+        {canPasskey ? (
+          <>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              disabled={busy || passkeyBusy}
+              onClick={() => void usePasskey()}
+            >
+              {passkeyBusy ? 'Waiting for your device…' : 'Use a passkey'}
+            </button>
+            <p className="tiny muted">
+              A passkey skips the password. Your password still works.
+            </p>
+          </>
+        ) : null}
         {adminConfigured ? (
           <p className="tiny muted">The app admin signs in here too.</p>
         ) : null}
@@ -1893,9 +1967,14 @@ export function KidMode({
       .map((completion) => completion.choreId),
   )
   const ledger = state.ledger.filter((entry) => entry.kidId === kid.id).slice(0, 8)
+  // Only an unanswered ask keeps the "waiting" tag; handed-over rewards can be
+  // asked for again once the wallet covers them.
   const requested = new Set(
     state.redemptions
-      .filter((redemption) => redemption.kidId === kid.id)
+      .filter(
+        (redemption) =>
+          redemption.kidId === kid.id && redemption.status === 'pending',
+      )
       .map((redemption) => redemption.rewardId),
   )
 

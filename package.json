@@ -11,6 +11,8 @@
   },
   "dependencies": {
     "@freebuff/auth": "0.1.0",
+    "@simplewebauthn/browser": "^14",
+    "@simplewebauthn/server": "^14",
     "bcryptjs": "^3.0.3",
     "hono": "^4.13.0",
     "react": "^19.2.0",

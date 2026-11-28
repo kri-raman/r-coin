@@ -27,7 +27,12 @@ export const RECURRENCES: Recurrence[] = [
 const MINUTE = 60_000
 const DAY = 86_400_000
 
-const schema = [
+/**
+ * Version 1 of the schema. It is the board tables as they were before
+ * migrations had versions, and it stays idempotent so a database created by an
+ * older build simply records that it is already at version 1.
+ */
+const baseline = [
   `CREATE TABLE IF NOT EXISTS kids (
     id TEXT PRIMARY KEY,
     owner_sub TEXT NOT NULL,
@@ -103,6 +108,7 @@ const schema = [
     id TEXT PRIMARY KEY,
     owner_sub TEXT NOT NULL,
     kid_id TEXT NOT NULL,
+    reward_id TEXT,
     title TEXT NOT NULL,
     target INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
@@ -201,18 +207,100 @@ async function ensureColumns(db: D1Database): Promise<void> {
   await addColumn(db, 'completions', 'photo_key', 'TEXT')
   await addColumn(db, 'settings', 'timezone', "TEXT NOT NULL DEFAULT 'UTC'")
   await addColumn(db, 'settings', 'week_start', 'INTEGER NOT NULL DEFAULT 1')
+  await addColumn(db, 'goals', 'reward_id', 'TEXT')
+}
+
+/** Version 2: passkey credentials and the challenges they are proved against. */
+const passkeyTables = [
+  `CREATE TABLE IF NOT EXISTS passkeys (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    credential_id TEXT NOT NULL UNIQUE,
+    public_key TEXT NOT NULL,
+    counter INTEGER NOT NULL DEFAULT 0,
+    transports TEXT NOT NULL DEFAULT '',
+    label TEXT NOT NULL,
+    device_type TEXT,
+    backed_up INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER
+  )`,
+  `CREATE INDEX IF NOT EXISTS passkeys_account ON passkeys(account_id)`,
+  // A challenge is a nonce with a purpose: it can be spent once, then never.
+  `CREATE TABLE IF NOT EXISTS webauthn_challenges (
+    challenge TEXT PRIMARY KEY,
+    account_id TEXT,
+    kind TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    used_at INTEGER
+  )`,
+  `CREATE INDEX IF NOT EXISTS webauthn_challenges_expiry ON webauthn_challenges(expires_at)`,
+]
+
+/**
+ * Ordered schema versions. Each `up` must be safe to run twice, because a
+ * database may already contain the tables from a build before versioning.
+ */
+export const MIGRATIONS: {
+  version: number
+  name: string
+  up: (db: D1Database) => Promise<void>
+}[] = [
+  {
+    version: 1,
+    name: 'board tables',
+    up: async (db) => {
+      await db.batch(baseline.map((sql) => db.prepare(sql)))
+      await ensureColumns(db)
+    },
+  },
+  {
+    version: 2,
+    name: 'passkeys and webauthn challenges',
+    up: async (db) => {
+      await db.batch(passkeyTables.map((sql) => db.prepare(sql)))
+    },
+  },
+]
+
+/**
+ * Apply every migration this database has not recorded yet. The versions table
+ * is the source of truth, so startup does not depend on guessing what exists.
+ */
+export async function migrate(db: D1Database): Promise<void> {
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at INTEGER NOT NULL
+      )`,
+    )
+    .run()
+  const applied = await db
+    .prepare('SELECT version FROM migrations')
+    .all<{ version: number }>()
+  const done = new Set((applied.results ?? []).map((row) => Number(row.version)))
+  for (const migration of MIGRATIONS) {
+    if (done.has(migration.version)) continue
+    await migration.up(db)
+    await db
+      .prepare(
+        'INSERT OR IGNORE INTO migrations (version, name, applied_at) VALUES (?, ?, ?)',
+      )
+      .bind(migration.version, migration.name, Date.now())
+      .run()
+  }
 }
 
 export function ensureSchema(db: D1Database): Promise<void> {
   let pending = ready.get(db)
   if (!pending) {
-    pending = db
-      .batch(schema.map((sql) => db.prepare(sql)))
-      .then(() => ensureColumns(db))
-      .catch((error) => {
-        ready.delete(db)
-        throw error
-      })
+    pending = migrate(db).catch((error) => {
+      ready.delete(db)
+      throw error
+    })
     ready.set(db, pending)
   }
   return pending
@@ -277,6 +365,7 @@ type LedgerRow = {
 type GoalRow = {
   id: string
   kid_id: string
+  reward_id: string | null
   title: string
   target: number
   created_at: number
@@ -361,6 +450,7 @@ const mapRedemption = (row: RedemptionRow): Redemption => ({
 const mapGoal = (row: GoalRow): Goal => ({
   id: row.id,
   kidId: row.kid_id,
+  rewardId: row.reward_id ?? null,
   title: row.title,
   target: Number(row.target) || 0,
   createdAt: row.created_at,
@@ -597,7 +687,7 @@ export async function loadState(
       .bind(owner),
     db
       .prepare(
-        `SELECT id, kid_id, title, target, created_at, done_at FROM goals
+        `SELECT id, kid_id, reward_id, title, target, created_at, done_at FROM goals
         WHERE owner_sub = ? ORDER BY created_at DESC LIMIT 24`,
       )
       .bind(owner),

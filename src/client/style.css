@@ -1080,6 +1080,15 @@ table {
   font-size: 1.1rem;
 }
 
+/*
+ * Cards in a row share a height, so a longer note used to leave its "I did it!"
+ * button floating mid-card. The action is always the last thing in a job card,
+ * so it takes the leftover space above it and sits on the bottom edge.
+ */
+.kidmode-jobs .chore > :last-child {
+  margin-top: auto;
+}
+
 .card.is-extra {
   border-style: dashed;
 }
@@ -1624,5 +1633,72 @@ table {
   .recap th,
   .recap td {
     border-bottom: 1px solid #ddd;
+  }
+}
+
+/* --------------------------------------------------------------- passkeys */
+
+.passkeys {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.passkey-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.passkey-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+}
+
+.passkey-what {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 0;
+}
+
+.passkey-confirm {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.passkey-confirm input,
+.passkey-add input {
+  min-height: var(--tap);
+  padding: 0 0.6rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--input-bg);
+  color: var(--ink);
+  font: inherit;
+}
+
+.passkey-add {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 0.5rem;
+  align-items: end;
+}
+
+@media (max-width: 640px) {
+  .passkey-add {
+    grid-template-columns: 1fr;
   }
 }

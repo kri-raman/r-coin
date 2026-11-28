@@ -1,9 +1,14 @@
-import { useState, type FormEvent } from 'react'
+import {
+  browserSupportsWebAuthn,
+  startRegistration,
+} from '@simplewebauthn/browser'
+import { useEffect, useState, type FormEvent } from 'react'
 import type {
   AppState,
   Goal,
   Kid,
   LedgerEntry,
+  PasskeySummary,
   Reward,
 } from '../shared/types'
 import { Avatar, Cash, Coins, Empty, LedgerList, shortDate, timeAgo } from './ui'
@@ -90,6 +95,18 @@ export function GoalTile({
   const saved = Math.max(0, Math.min(kid.balance, goal.target))
   const percent = Math.min(100, Math.round((saved / goal.target) * 100))
   const left = Math.max(0, goal.target - kid.balance)
+  const reward = state.rewards.find((each) => each.id === goal.rewardId) ?? null
+  // Already asked: the parent has the request on their board until they answer.
+  const asked = state.redemptions.some(
+    (ask) =>
+      ask.kidId === kid.id &&
+      ask.status === 'pending' &&
+      (goal.rewardId ? ask.rewardId === goal.rewardId : ask.title === goal.title),
+  )
+  const askPath =
+    reward && kid.balance >= goal.target
+      ? `/api/app/rewards/${reward.id}/redeem`
+      : null
   return (
     <div className="goal">
       <div className="goal-head">
@@ -110,10 +127,23 @@ export function GoalTile({
       </div>
       <div className="goal-foot">
         <span className="tiny muted">
-          {left > 0 ? `${left} r-coins to go` : 'Target reached — ask for it!'}
+          {asked
+            ? 'Asked — waiting for a grown-up'
+            : left > 0
+              ? `${left} r-coins to go`
+              : 'Target reached'}
         </span>
         <Cash coins={goal.target} rate={rate} />
         <span className="spacer" />
+        {askPath && !asked ? (
+          <button
+            className="btn btn-small btn-coin"
+            disabled={busy}
+            onClick={() => void send(askPath, 'POST', { kidId: kid.id })}
+          >
+            Ask for it
+          </button>
+        ) : null}
         <button
           className="link"
           disabled={busy}
@@ -155,6 +185,7 @@ function GoalPicker({
           onClick={() =>
             void send('/api/app/goals', 'POST', {
               kidId: kid.id,
+              rewardId: reward.id,
               title: reward.title,
               target: reward.cost,
             })
@@ -539,6 +570,249 @@ export function ThemePicker() {
           <span className="tiny muted">{theme.hint}</span>
         </button>
       ))}
+    </div>
+  )
+}
+
+/* ----------------------------------------------------------------- passkeys */
+
+/**
+ * The words a browser throws away on purpose. A cancelled prompt is normal, so
+ * it reads as a plain note rather than a failure.
+ */
+function passkeyMessage(error: unknown): string {
+  const name = error instanceof Error ? error.name : ''
+  if (name === 'NotAllowedError')
+    return 'The passkey prompt was dismissed or timed out. Nothing changed.'
+  if (name === 'InvalidStateError')
+    return 'That device already has a passkey for this account.'
+  if (name === 'SecurityError' || name === 'NotSupportedError')
+    return 'This address cannot use passkeys. They need the app’s own HTTPS address.'
+  return 'This device could not finish the passkey. Try again, or keep using your password.'
+}
+
+export function PasskeyPanel() {
+  const [passkeys, setPasskeys] = useState<PasskeySummary[] | null>(null)
+  const [label, setLabel] = useState('')
+  const [password, setPassword] = useState('')
+  const [removing, setRemoving] = useState<string | null>(null)
+  const [removePassword, setRemovePassword] = useState('')
+  const [problem, setProblem] = useState('')
+  const [note, setNote] = useState('')
+  const [busy, setBusy] = useState(false)
+  const supported = browserSupportsWebAuthn()
+
+  useEffect(() => {
+    let live = true
+    void (async () => {
+      try {
+        const response = await fetch('/api/auth/passkeys')
+        const payload = (await response.json().catch(() => ({}))) as {
+          passkeys?: PasskeySummary[]
+        }
+        if (live) setPasskeys(response.ok ? (payload.passkeys ?? []) : [])
+      } catch {
+        if (live) setPasskeys([])
+      }
+    })()
+    return () => {
+      live = false
+    }
+  }, [])
+
+  async function enroll(event: FormEvent) {
+    event.preventDefault()
+    setProblem('')
+    setNote('')
+    setBusy(true)
+    try {
+      const start = await fetch('/api/auth/passkey/register/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      })
+      const offered = (await start.json().catch(() => ({}))) as {
+        options?: unknown
+        error?: string
+      }
+      if (!start.ok || !offered.options) {
+        setProblem(offered.error ?? 'That did not work. Please try again.')
+        return
+      }
+      const response = await startRegistration({
+        optionsJSON: offered.options as never,
+      })
+      const finish = await fetch('/api/auth/passkey/register/finish', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ response, label: label.trim() || 'Passkey' }),
+      })
+      const saved = (await finish.json().catch(() => ({}))) as {
+        passkeys?: PasskeySummary[]
+        error?: string
+      }
+      if (!finish.ok) {
+        setProblem(saved.error ?? 'That did not work. Please try again.')
+        return
+      }
+      setPasskeys(saved.passkeys ?? [])
+      setLabel('')
+      setPassword('')
+      setNote('Passkey added. You can use it on that device to sign in.')
+    } catch (error) {
+      setProblem(passkeyMessage(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function remove(id: string) {
+    setProblem('')
+    setNote('')
+    setBusy(true)
+    try {
+      const response = await fetch(`/api/auth/passkeys/${id}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: removePassword }),
+      })
+      const payload = (await response.json().catch(() => ({}))) as {
+        passkeys?: PasskeySummary[]
+        error?: string
+      }
+      if (!response.ok) {
+        setProblem(payload.error ?? 'That passkey could not be removed.')
+        return
+      }
+      setPasskeys(payload.passkeys ?? [])
+      setRemoving(null)
+      setRemovePassword('')
+      setNote('Passkey removed.')
+    } catch {
+      setProblem('Could not reach the app. Please try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="passkeys">
+      <p className="muted tiny">
+        A passkey signs you in with this device’s face, finger or screen lock
+        instead of typing a password. Your password keeps working, so it is
+        always the way back in.
+      </p>
+      {problem ? (
+        <p role="alert" className="error">
+          {problem}
+        </p>
+      ) : null}
+      {note ? <p className="notice">{note}</p> : null}
+
+      {passkeys && passkeys.length > 0 ? (
+        <ul className="passkey-list">
+          {passkeys.map((passkey) => (
+            <li className="passkey-row" key={passkey.id}>
+              <div className="passkey-what">
+                <strong>{passkey.label}</strong>
+                <span className="tiny muted">
+                  added {shortDate(passkey.createdAt)}
+                  {passkey.lastUsedAt
+                    ? ` · last used ${timeAgo(passkey.lastUsedAt)}`
+                    : ' · not used yet'}
+                  {passkey.backedUp ? ' · synced' : ''}
+                </span>
+              </div>
+              {removing === passkey.id ? (
+                <form
+                  className="passkey-confirm"
+                  onSubmit={(event) => {
+                    event.preventDefault()
+                    void remove(passkey.id)
+                  }}
+                >
+                  <input
+                    type="password"
+                    value={removePassword}
+                    onChange={(event) => setRemovePassword(event.target.value)}
+                    placeholder="Your password"
+                    aria-label="Password to remove this passkey"
+                    autoComplete="current-password"
+                    required
+                    autoFocus
+                  />
+                  <button
+                    className="btn btn-small"
+                    disabled={busy || !removePassword}
+                  >
+                    Remove
+                  </button>
+                  <button
+                    type="button"
+                    className="link"
+                    onClick={() => {
+                      setRemoving(null)
+                      setRemovePassword('')
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </form>
+              ) : (
+                <button
+                  className="link"
+                  disabled={busy}
+                  onClick={() => {
+                    setRemoving(passkey.id)
+                    setRemovePassword('')
+                  }}
+                >
+                  Remove
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      ) : passkeys ? (
+        <p className="muted tiny">No passkeys on this account yet.</p>
+      ) : null}
+
+      {supported ? (
+        <form className="passkey-add" onSubmit={enroll}>
+          <label className="field">
+            <span>Name this device</span>
+            <input
+              value={label}
+              onChange={(event) => setLabel(event.target.value)}
+              maxLength={40}
+              placeholder="Priya’s iPad"
+            />
+          </label>
+          <label className="field">
+            <span>Your password</span>
+            <input
+              type="password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              autoComplete="current-password"
+              required
+            />
+          </label>
+          <button className="btn btn-small" disabled={busy || !password}>
+            {busy ? 'Waiting for your device…' : 'Add a passkey'}
+          </button>
+        </form>
+      ) : (
+        <p className="muted tiny">
+          This browser cannot create passkeys. Your password still works.
+        </p>
+      )}
+
+      <p className="muted tiny">
+        Recovery: sign in with your password and remove a lost passkey here. If
+        you cannot sign in at all, the app admin can reset your password — that
+        keeps your passkeys — or disable the account, which removes them.
+      </p>
     </div>
   )
 }
