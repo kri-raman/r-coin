@@ -3,6 +3,11 @@
   "name": "web-app",
   "main": "src/worker/index.ts",
   "compatibility_date": "2026-11-11",
+  // A CI deploy runs `wrangler deploy` on a fresh clone with no dist/ yet, so
+  // Wrangler builds the assets itself before bundling the Worker.
+  "build": {
+    "command": "npm run build"
+  },
   // `directory` is required by a plain `wrangler deploy`; the Vite plugin
   // replaces it with its own output path when it builds.
   "assets": {
