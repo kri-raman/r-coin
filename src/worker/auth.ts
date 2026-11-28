@@ -155,6 +155,17 @@ export function appOrigin(request: Request, env: Env): string | null {
   )
 }
 
+/**
+ * The origins a mutating request may claim: the one the request arrived on,
+ * plus the canonical one when configured. A cross-site page sends its own
+ * origin and is still refused.
+ */
+export function allowedOrigins(request: Request, env: Env): string[] {
+  const origins = [new URL(request.url).origin]
+  if (env.APP_ORIGIN) origins.push(new URL(env.APP_ORIGIN).origin)
+  return [...new Set(origins)]
+}
+
 /** Cookies are only marked Secure when the app is actually served over TLS. */
 export function secureCookies(request: Request, env: Env): boolean {
   const origin = appOrigin(request, env) ?? new URL(request.url).origin

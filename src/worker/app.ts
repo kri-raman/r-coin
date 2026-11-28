@@ -34,7 +34,7 @@ import {
 import {
   adminConfigured,
   adminLoginName,
-  appOrigin,
+  allowedOrigins,
   currentUser,
   isLocalPreview,
   secureCookies,
@@ -151,10 +151,10 @@ export function createApp(authenticate: Authenticate = currentUser) {
     const identity = await authenticate(c.req.raw, c.env)
     return identity ? resolve(identity) : null
   }
-  const sameOrigin = (c: Context<AppContext>): boolean => {
-    const origin = appOrigin(c.req.raw, c.env)
-    return Boolean(origin) && isSameOriginRequest(c.req.raw, origin as string)
-  }
+  const sameOrigin = (c: Context<AppContext>): boolean =>
+    allowedOrigins(c.req.raw, c.env).some((origin) =>
+      isSameOriginRequest(c.req.raw, origin),
+    )
   const secure = (c: Context<AppContext>) => secureCookies(c.req.raw, c.env)
   const tooMany = (c: Context<AppContext>, until: number) =>
     c.json(

@@ -997,3 +997,41 @@ test('repeated wrong passwords lock a login for a while', async () => {
     'Too many tries',
   )
 })
+
+test('a Worker deployment signs in without APP_ORIGIN and still refuses foreign origins', async () => {
+  // A plain `wrangler deploy` has no APP_ORIGIN variable at all.
+  const bare: Env = { DB: env.DB, ASSETS: env.ASSETS }
+  const instance = createApp(currentUser)
+  await ensureSchema(env.DB!)
+  await env.DB!.prepare(
+    `INSERT OR REPLACE INTO accounts (id, household_id, role, login, name, password_hash, kid_id, must_reset, disabled, last_login_at, created_at)
+    VALUES ('acc-bare', 'house-bare', 'parent', 'bare-parent', 'Bare', ?, NULL, 0, 0, NULL, ?)`,
+  )
+    .bind(await hashSecret('another long password'), Date.now())
+    .run()
+
+  const signIn = (origin: string) =>
+    instance.request(
+      'https://r-coin.example.workers.dev/api/auth/login',
+      {
+        method: 'POST',
+        headers: { Origin: origin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          login: 'bare-parent',
+          password: 'another long password',
+        }),
+      },
+      bare,
+    )
+
+  const foreign = await signIn('https://evil.example')
+  expect(foreign.status).toBe(403)
+  expect(((await foreign.json()) as { error: string }).error).toBe(
+    'Cross-origin request refused.',
+  )
+
+  // The request's own origin is trusted, no configuration needed.
+  const own = await signIn('https://r-coin.example.workers.dev')
+  expect(own.status).toBe(200)
+  expect(own.headers.get('Set-Cookie') ?? '').toContain('Secure')
+})
