@@ -542,6 +542,68 @@ test('a parent can invite a second grown-up to the same board', async () => {
   expect(body.user.mustReset).toBe(true)
 })
 
+test('a parent can manage the other grown-up they invited', async () => {
+  const user = 'co-manage'
+  await newKid(user, 'Ada')
+  const invited = (await (
+    await call('/api/app/parents', user, 'POST', {
+      name: 'Sam',
+      login: 'sam-manage',
+    })
+  ).json()) as { parent: { id: string }; tempPassword: string }
+  const id = invited.parent.id
+
+  // The list holds this board's grown-ups, with the one fresh invitation.
+  const listed = (await (await call('/api/app/parents', user)).json()) as {
+    parents: { login: string; mustReset: boolean }[]
+  }
+  expect(listed.parents.map((parent) => parent.login)).toEqual(['sam-manage'])
+  expect(listed.parents[0]?.mustReset).toBe(true)
+
+  // A fresh one-time password replaces the old one and signs them out.
+  const reset = (await (
+    await call(`/api/app/parents/${id}/reset`, user, 'POST', {})
+  ).json()) as { invite: { password: string }; parents: { mustReset: boolean }[] }
+  expect(reset.invite.password).not.toBe(invited.tempPassword)
+  expect(reset.parents[0]?.mustReset).toBe(true)
+
+  // Lock out, then let them back in.
+  const locked = (await (
+    await call(`/api/app/parents/${id}/access`, user, 'POST', { disabled: true })
+  ).json()) as { parents: { disabled: boolean }[] }
+  expect(locked.parents[0]?.disabled).toBe(true)
+  const allowed = (await (
+    await call(`/api/app/parents/${id}/access`, user, 'POST', { disabled: false })
+  ).json()) as { parents: { disabled: boolean }[] }
+  expect(allowed.parents[0]?.disabled).toBe(false)
+
+  // Another board's grown-up is not this parent's to touch.
+  expect(
+    (
+      await call(`/api/app/parents/${id}/access`, 'another-board', 'POST', {
+        disabled: true,
+      })
+    ).status,
+  ).toBe(404)
+
+  // Removing takes the login away for good.
+  expect((await call(`/api/app/parents/${id}`, user, 'DELETE')).status).toBe(200)
+  const after = (await (await call('/api/app/parents', user)).json()) as {
+    parents: unknown[]
+  }
+  expect(after.parents).toEqual([])
+  const signIn = await app.request(
+    'https://app.example.test/api/auth/login',
+    {
+      method: 'POST',
+      headers: { Origin: env.APP_ORIGIN ?? '', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ login: 'sam-manage', password: reset.invite.password }),
+    },
+    env,
+  )
+  expect(signIn.status).toBe(401)
+})
+
 /* ------------------------------------------------------- coin corrections */
 
 test('a parent can add or take coins, with a reason on the ledger', async () => {

@@ -107,11 +107,17 @@ function App() {
   // can sit on one of them.
   useEffect(() => {
     const sync = () => {
-      const fridgeLink = /^#\/?view\/([A-Za-z0-9_-]{20,80})$/.exec(
+      // The link made in Setup is a real address, /view/<token>, so it can be
+      // pasted onto a fridge tablet; the hash form also works from a board tab.
+      const onPath = /^\/view\/([A-Za-z0-9_-]{20,80})\/?$/.exec(
+        window.location.pathname,
+      )
+      const onHash = /^#\/?view\/([A-Za-z0-9_-]{20,80})$/.exec(
         window.location.hash,
       )
-      if (fridgeLink) {
-        setFridge(fridgeLink[1]!)
+      const token = onPath?.[1] ?? onHash?.[1]
+      if (token) {
+        setFridge(token)
         setHashKid(null)
         return
       }
@@ -371,6 +377,11 @@ function App() {
     if (payload.user) adopt(payload.user)
   }
 
+  // The fridge link is public: no session, no board state, nothing to approve.
+  // It is answered before the session is even read, so a grandparent's phone
+  // never stops on a sign-in card on the way to the board.
+  if (fridge) return <SharedBoard token={fridge} />
+
   if (!loaded)
     return (
       <div className="app">
@@ -378,14 +389,6 @@ function App() {
           <p className="muted">Loading the board…</p>
         </main>
       </div>
-    )
-
-  // The fridge link is public: no session, no board state, nothing to approve.
-  if (fridge)
-    return (
-      <>
-        <SharedBoard token={fridge} />
-      </>
     )
 
   if (!user) {

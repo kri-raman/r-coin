@@ -1404,6 +1404,26 @@ table {
   justify-content: space-between;
 }
 
+/* The grown-ups on this board, managed by the parents themselves. */
+.co-parents {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0 0 0.9rem;
+  padding: 0;
+  list-style: none;
+}
+
+.co-parent {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 0.55rem 0.7rem;
+}
+
 /* ---------------------------------------------------------------- sign in */
 
 .signin {

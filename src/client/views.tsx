@@ -1293,9 +1293,111 @@ function AccessTab({ state }: { state: AppState }) {
         }
       />
 
+      <h3 className="foot-h">Your password</h3>
+      <PasswordForm />
+
       <h3 className="foot-h">Passkeys</h3>
       <PasskeyPanel />
     </div>
+  )
+}
+
+/** A grown-up changes their own password without waiting for a reset. */
+function PasswordForm() {
+  const [current, setCurrent] = useState('')
+  const [next, setNext] = useState('')
+  const [again, setAgain] = useState('')
+  const [problem, setProblem] = useState('')
+  const [note, setNote] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  return (
+    <form
+      className="password-form"
+      onSubmit={async (event) => {
+        event.preventDefault()
+        setProblem('')
+        setNote('')
+        if (next !== again) {
+          setProblem('The two new passwords do not match.')
+          return
+        }
+        setBusy(true)
+        try {
+          const response = await fetch('/api/auth/password', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ current, next }),
+          })
+          const payload = (await response.json().catch(() => ({}))) as {
+            error?: string
+          }
+          if (!response.ok) {
+            setProblem(payload.error ?? 'That did not work. Please try again.')
+            return
+          }
+          setCurrent('')
+          setNext('')
+          setAgain('')
+          setNote('Your password is saved. Your other devices are signed out.')
+        } catch {
+          setProblem('Could not reach the app. Please try again.')
+        } finally {
+          setBusy(false)
+        }
+      }}
+    >
+      <p className="muted tiny">
+        Change the password you sign in with. Your passkeys keep working, and any
+        other device signed in to this account is signed out.
+      </p>
+      <div className="form-row">
+        <label className="field field-grow">
+          <span>Current password</span>
+          <input
+            type="password"
+            value={current}
+            onChange={(event) => setCurrent(event.target.value)}
+            autoComplete="current-password"
+            required
+          />
+        </label>
+        <label className="field field-grow">
+          <span>New password</span>
+          <input
+            type="password"
+            value={next}
+            onChange={(event) => setNext(event.target.value)}
+            autoComplete="new-password"
+            required
+          />
+        </label>
+        <label className="field field-grow">
+          <span>New password again</span>
+          <input
+            type="password"
+            value={again}
+            onChange={(event) => setAgain(event.target.value)}
+            autoComplete="new-password"
+            required
+          />
+        </label>
+      </div>
+      {problem ? (
+        <p role="alert" className="error">
+          {problem}
+        </p>
+      ) : null}
+      {note ? <p className="notice">{note}</p> : null}
+      <div className="form-actions">
+        <button
+          className="btn btn-small"
+          disabled={busy || !current || !next || !again}
+        >
+          {busy ? 'Saving…' : 'Change my password'}
+        </button>
+      </div>
+    </form>
   )
 }
 

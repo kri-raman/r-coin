@@ -14,6 +14,7 @@ import type {
   Goal,
   Kid,
   LedgerEntry,
+  ParentSummary,
   PasskeySummary,
   Reward,
   SessionSummary,
@@ -1244,41 +1245,188 @@ export function HouseClockTab({
 export function CoParentPanel({ busy }: { busy: boolean }) {
   const [name, setName] = useState('')
   const [login, setLogin] = useState('')
+  const [parents, setParents] = useState<ParentSummary[] | null>(null)
+  const [me, setMe] = useState<string | null>(null)
   const [ticket, setTicket] = useState<{ login: string; password: string } | null>(null)
+  const [confirmId, setConfirmId] = useState<string | null>(null)
   const [problem, setProblem] = useState('')
+  const [note, setNote] = useState('')
+  const [working, setWorking] = useState(false)
 
-  async function invite(event: FormEvent) {
-    event.preventDefault()
-    setProblem('')
+  const load = useCallback(async () => {
     try {
-      const response = await fetch('/api/app/parents', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, login }),
-      })
+      const response = await fetch('/api/app/parents')
       const payload = (await response.json().catch(() => ({}))) as {
-        parent?: { login: string }
-        tempPassword?: string
+        parents?: ParentSummary[]
+        me?: string | null
         error?: string
       }
-      if (!response.ok || !payload.tempPassword) {
-        setProblem(payload.error ?? 'That did not work. Please try again.')
+      if (!response.ok) {
+        setProblem(payload.error ?? 'Could not load the grown-ups.')
         return
       }
-      setTicket({ login: payload.parent?.login ?? login, password: payload.tempPassword })
-      setName('')
-      setLogin('')
+      setParents(payload.parents ?? [])
+      setMe(payload.me ?? null)
     } catch {
       setProblem('Could not reach the app. Please try again.')
     }
+  }, [])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  /** Every call answers with the whole list, so the panel never drifts. */
+  async function call(
+    path: string,
+    method: string,
+    body?: unknown,
+  ): Promise<boolean> {
+    setWorking(true)
+    setProblem('')
+    setNote('')
+    try {
+      const response = await fetch(path, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      })
+      const payload = (await response.json().catch(() => ({}))) as {
+        parents?: ParentSummary[]
+        invite?: { login: string; password: string }
+        error?: string
+      }
+      if (!response.ok) {
+        setProblem(payload.error ?? 'That did not work. Please try again.')
+        return false
+      }
+      if (payload.parents) setParents(payload.parents)
+      if (payload.invite) setTicket(payload.invite)
+      return true
+    } catch {
+      setProblem('Could not reach the app. Please try again.')
+      return false
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  async function invite(event: FormEvent) {
+    event.preventDefault()
+    const ok = await call('/api/app/parents', 'POST', { name, login })
+    if (!ok) return
+    setName('')
+    setLogin('')
+    setNote('Invited. Hand over the one-time password below.')
   }
 
   return (
     <div className="settings-block">
       <p className="muted">
         Give the other grown-up their own login on this same board. They choose
-        a password the first time they sign in.
+        a password the first time they sign in, and either parent can hand out a
+        new one, lock the other out or remove them here.
       </p>
+      {parents?.length ? (
+        <ul className="co-parents">
+          {parents.map((parent) => {
+            const self = parent.id === me
+            return (
+              <li className="co-parent" key={parent.id}>
+                <div>
+                  <strong>{parent.name}</strong>
+                  <span className="tiny muted"> {parent.login}</span>
+                  {self ? <span className="tag">you</span> : null}
+                  {parent.mustReset ? (
+                    <span className="tag-sched">one-time password</span>
+                  ) : null}
+                  {parent.disabled ? (
+                    <span className="tag-time">locked out</span>
+                  ) : null}
+                </div>
+                {self ? (
+                  <span className="tiny muted">
+                    Change your own password under Access.
+                  </span>
+                ) : confirmId === parent.id ? (
+                  <div className="access-actions">
+                    <span className="tiny">Remove {parent.name} for good?</span>
+                    <button
+                      type="button"
+                      className="btn btn-small"
+                      disabled={working}
+                      onClick={() => {
+                        void (async () => {
+                          const ok = await call(
+                            `/api/app/parents/${parent.id}`,
+                            'DELETE',
+                          )
+                          setConfirmId(null)
+                          if (ok)
+                            setNote(`${parent.name} can no longer sign in.`)
+                        })()
+                      }}
+                    >
+                      Yes, remove
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-small btn-ghost"
+                      disabled={working}
+                      onClick={() => setConfirmId(null)}
+                    >
+                      Keep
+                    </button>
+                  </div>
+                ) : (
+                  <div className="access-actions">
+                    <button
+                      type="button"
+                      className="btn btn-small btn-ghost"
+                      disabled={working}
+                      onClick={() => {
+                        void (async () => {
+                          const ok = await call(
+                            `/api/app/parents/${parent.id}/reset`,
+                            'POST',
+                            {},
+                          )
+                          if (ok)
+                            setNote('Hand over the new one-time password below.')
+                        })()
+                      }}
+                    >
+                      New one-time password
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-small btn-ghost"
+                      disabled={working}
+                      onClick={() =>
+                        void call(
+                          `/api/app/parents/${parent.id}/access`,
+                          'POST',
+                          { disabled: !parent.disabled },
+                        )
+                      }
+                    >
+                      {parent.disabled ? 'Allow sign-in' : 'Lock out'}
+                    </button>
+                    <button
+                      type="button"
+                      className="link"
+                      disabled={working}
+                      onClick={() => setConfirmId(parent.id)}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      ) : null}
       <form className="form-row" onSubmit={invite}>
         <label className="field field-grow">
           <span>Their name</span>
@@ -1311,6 +1459,7 @@ export function CoParentPanel({ busy }: { busy: boolean }) {
           {problem}
         </p>
       ) : null}
+      {note ? <p className="notice tiny">{note}</p> : null}
       {ticket ? (
         <div className="invite-ticket" role="status">
           <strong>Hand this over now — it is shown once.</strong>

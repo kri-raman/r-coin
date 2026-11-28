@@ -101,7 +101,13 @@ Runs on Cloudflare Workers with a D1 database.
   Daily chores return at local midnight and weekly ones on that weekday, instead
   of a rolling 24 hours from the last approval.
 - **Co-parents** — a parent can invite the other grown-up onto the same board;
-  they get a one-time password and choose their own at first sign-in.
+  they get a one-time password and choose their own at first sign-in. Both are
+  listed under House rules, where either can hand out a new one-time password,
+  lock the other out or remove them — never their own account. Each grown-up
+  changes their own password under Setup → Access.
+- **The fridge link** — a read-only page at `/view/<token>` for the fridge or a
+  grandparent's phone: no login, just first names, wallets, the jobs on the
+  board and how many things wait for a grown-up. Switching it off kills it.
 - **Photo proof** — when a file bucket is bound as `FILES`, a kid can attach a
   photo (shrunk in the browser before it is sent) to a claim, and the parent sees
   a link to it in the approvals list. Without the binding the button is hidden.

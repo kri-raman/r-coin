@@ -4,6 +4,8 @@ import { APP_ROUTES, allowedFor, canTouchKid } from '../src/worker/policy'
 test('parent-only routes refuse a kid, household routes allow one', () => {
   expect(allowedFor('GET', '/api/app/access')).toBe('parent')
   expect(allowedFor('POST', '/api/app/chores')).toBe('parent')
+  expect(allowedFor('GET', '/api/app/parents')).toBe('parent')
+  expect(allowedFor('DELETE', '/api/app/parents/abc-123')).toBe('parent')
   expect(allowedFor('DELETE', '/api/app/rates/abc-123')).toBe('parent')
   expect(allowedFor('POST', '/api/app/rates/abc-123/activate')).toBe('parent')
 
@@ -40,7 +42,7 @@ test('every household route in the worker is declared in the policy table', asyn
     ...source.matchAll(/app\.(get|post|patch|delete)\('(\/api\/app[^']*)'/g),
   ].map((match) => `${match[1]!.toUpperCase()} ${match[2]!}`)
 
-  expect(routes.length).toBe(43)
+  expect(routes.length).toBe(47)
   const missing = routes.filter((route) => !declared.has(route))
   expect(missing).toEqual([])
   // And the table never promises a route that does not exist.

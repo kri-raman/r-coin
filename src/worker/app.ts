@@ -2094,7 +2094,127 @@ export function createApp(authenticate: Authenticate = currentUser) {
       )
       .bind(id, owner, login, name, await hashSecret(password), Date.now())
       .run()
-    return c.json({ parent: { id, name, login }, tempPassword: password })
+    return c.json({
+      parent: { id, name, login },
+      tempPassword: password,
+      parents: await parentList(db, owner),
+      invite: { login, password },
+    })
+  })
+
+  /** The grown-ups of one board, and nothing from any other board. */
+  const parentList = async (db: D1Database, householdId: string) =>
+    (
+      await db
+        .prepare(
+          `SELECT id, name, login, must_reset, disabled, last_login_at
+          FROM accounts WHERE household_id = ? AND role = 'parent'
+          ORDER BY created_at ASC`,
+        )
+        .bind(householdId)
+        .all<{
+          id: string
+          name: string
+          login: string
+          must_reset: number
+          disabled: number
+          last_login_at: number | null
+        }>()
+    ).results?.map((row) => ({
+      id: row.id,
+      name: row.name,
+      login: row.login,
+      mustReset: Boolean(row.must_reset),
+      disabled: Boolean(row.disabled),
+      lastLoginAt: row.last_login_at === null ? null : Number(row.last_login_at),
+    })) ?? []
+
+  /** A grown-up of this household, or null: another board's id stays invisible. */
+  const parentOf = async (
+    db: D1Database,
+    householdId: string,
+    id: string,
+  ): Promise<AccountRow | null> =>
+    db
+      .prepare(
+        `SELECT * FROM accounts
+        WHERE id = ? AND household_id = ? AND role = 'parent'`,
+      )
+      .bind(id, householdId)
+      .first<AccountRow>()
+
+  /** Every grown-up on this board, so one parent can manage the others. */
+  app.get('/api/app/parents', async (c) => {
+    const user = c.get('user')
+    return c.json({
+      parents: await parentList(c.get('db'), user.sub),
+      me: user.accountId ?? null,
+    })
+  })
+
+  /**
+   * A fresh one-time password for the other grown-up. Their passkeys stay, so a
+   * forgotten password does not cost them the device they signed in on.
+   */
+  app.post('/api/app/parents/:id/reset', async (c) => {
+    const user = c.get('user')
+    const db = c.get('db')
+    const account = await parentOf(db, user.sub, c.req.param('id'))
+    if (!account)
+      return c.json({ error: 'That grown-up could not be found.' }, 404)
+    if (account.id === user.accountId)
+      return bad(c, 'That is you. Choose your own password under Access.')
+    const password = temporaryPassword()
+    await db
+      .prepare(
+        'UPDATE accounts SET password_hash = ?, must_reset = 1, disabled = 0 WHERE id = ?',
+      )
+      .bind(await hashSecret(password), account.id)
+      .run()
+    await deleteSessionsForAccount(db, account.id)
+    return c.json({
+      parents: await parentList(db, user.sub),
+      invite: { login: account.login, password },
+    })
+  })
+
+  /** Lock the other grown-up out, or let them back in. */
+  app.post('/api/app/parents/:id/access', async (c) => {
+    const user = c.get('user')
+    const db = c.get('db')
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['disabled']) || typeof body.disabled !== 'boolean')
+      return bad(c, 'Say whether the grown-up is locked out.')
+    const account = await parentOf(db, user.sub, c.req.param('id'))
+    if (!account)
+      return c.json({ error: 'That grown-up could not be found.' }, 404)
+    if (account.id === user.accountId)
+      return bad(c, 'You cannot lock yourself out of the board.')
+    await db
+      .prepare('UPDATE accounts SET disabled = ? WHERE id = ?')
+      .bind(body.disabled ? 1 : 0, account.id)
+      .run()
+    if (body.disabled) {
+      // A lockout is meant to shut the door now, so sessions and passkeys go.
+      await deletePasskeysForAccount(db, account.id)
+      await deleteSessionsForAccount(db, account.id)
+    }
+    return c.json({ parents: await parentList(db, user.sub) })
+  })
+
+  /** Take the other grown-up off this board for good. */
+  app.delete('/api/app/parents/:id', async (c) => {
+    const user = c.get('user')
+    const db = c.get('db')
+    const account = await parentOf(db, user.sub, c.req.param('id'))
+    if (!account)
+      return c.json({ error: 'That grown-up could not be found.' }, 404)
+    if (account.id === user.accountId)
+      return bad(c, 'You cannot remove your own account.')
+    await deletePasskeysForAccount(db, account.id)
+    await deleteSessionsForAccount(db, account.id)
+    await db.prepare('DELETE FROM accounts WHERE id = ?').bind(account.id).run()
+    return c.json({ parents: await parentList(db, user.sub) })
   })
 
   // ----------------------------------------------------------------- goals
