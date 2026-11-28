@@ -458,12 +458,6 @@ table {
   background: radial-gradient(circle at 32% 26%, var(--coin-1), var(--coin-2) 80%);
 }
 
-.cash {
-  color: var(--ink-soft);
-  font-size: 0.82rem;
-  font-variant-numeric: tabular-nums;
-}
-
 /* ----------------------------------------------------------------- buttons */
 
 .btn {

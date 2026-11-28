@@ -1,6 +1,7 @@
 import {
   browserSupportsWebAuthn,
   startAuthentication,
+  startRegistration,
 } from '@simplewebauthn/browser'
 import { useEffect, useState, type FormEvent } from 'react'
 import type {
@@ -16,7 +17,6 @@ import type {
 } from '../shared/types'
 import {
   Avatar,
-  Cash,
   choreState,
   Coins,
   Empty,
@@ -42,6 +42,7 @@ import {
   RecentPayouts,
   SafeAdmin,
   NotificationPanel,
+  passkeyMessage,
   SafeTile,
   SessionsPanel,
   shrinkPhoto,
@@ -121,8 +122,6 @@ function HouseholdPanel({ state }: { state: AppState }) {
     state.completions.length +
     state.redemptions.length +
     (state.cashOuts?.length ?? 0)
-  const rate = state.rates.find((each) => each.active) ?? null
-
   return (
     <section className="tile tile-hero">
       <div className="hero">
@@ -142,7 +141,6 @@ function HouseholdPanel({ state }: { state: AppState }) {
           <div className="stat">
             <span>{wallet}</span>
             <small>r-coins in wallets</small>
-            <Cash coins={wallet} rate={rate} />
           </div>
           <div className="stat">
             <span>{waiting}</span>
@@ -162,7 +160,6 @@ function HouseholdPanel({ state }: { state: AppState }) {
             <span className="kid-card-text">
               <strong>{kid.name}</strong>
               <Coins value={kid.balance} />
-              <Cash coins={kid.balance} rate={rate} />
             </span>
             <span className="kid-card-go" aria-hidden="true">
               →
@@ -777,7 +774,6 @@ export function RewardsView({ state, send, busy }: ViewProps) {
   const [editingId, setEditingId] = useState<string | null>(null)
   const [redeeming, setRedeeming] = useState<string | null>(null)
   const editing = state.rewards.find((reward) => reward.id === editingId) ?? null
-  const rate = state.rates.find((each) => each.active) ?? null
 
   return (
     <>
@@ -827,7 +823,6 @@ export function RewardsView({ state, send, busy }: ViewProps) {
                 <Coins value={reward.cost} />
               </div>
               <h3>{reward.title}</h3>
-              <Cash coins={reward.cost} rate={rate} />
               {reward.perMonth > 0 ? (
                 <span className="tag">
                   {reward.perMonth} a month, each kid
@@ -998,7 +993,6 @@ export function KidsView({ state, send, busy }: ViewProps) {
   const [adding, setAdding] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [confirmId, setConfirmId] = useState<string | null>(null)
-  const rate = state.rates.find((each) => each.active) ?? null
 
   return (
     <section className="section">
@@ -1042,7 +1036,6 @@ export function KidsView({ state, send, busy }: ViewProps) {
                   <div>
                     <h3>{kid.name}</h3>
                     <Coins value={kid.balance} large />
-                    <Cash coins={kid.balance} rate={rate} />
                   </div>
                   <span className="spacer" />
                   <a className="btn btn-small btn-ghost" href={`#kid/${kid.id}`}>
@@ -1597,6 +1590,62 @@ export function SetPassword({
   const [again, setAgain] = useState('')
   const [problem, setProblem] = useState('')
   const [busy, setBusy] = useState(false)
+  // The first sign-in has a second beat: the new password is already the way
+  // back in, so offer a passkey for this device before the board opens.
+  const [step, setStep] = useState<'password' | 'passkey'>('password')
+  const [saved, setSaved] = useState<SessionUser | null>(null)
+  const [added, setAdded] = useState(false)
+  const [passkeyNote, setPasskeyNote] = useState('')
+  const [passkeyBusy, setPasskeyBusy] = useState(false)
+  const offerPasskey =
+    forced && user.role === 'parent' && browserSupportsWebAuthn()
+
+  async function addPasskey() {
+    setProblem('')
+    setPasskeyNote('')
+    setPasskeyBusy(true)
+    try {
+      // The password saved a moment ago is the one being confirmed here.
+      const start = await fetch('/api/auth/passkey/register/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: next }),
+      })
+      const offered = (await start.json().catch(() => ({}))) as {
+        options?: unknown
+        error?: string
+      }
+      if (!start.ok || !offered.options) {
+        setProblem(offered.error ?? 'That did not work. Please try again.')
+        return
+      }
+      const response = await startRegistration({
+        optionsJSON: offered.options as never,
+      })
+      const finish = await fetch('/api/auth/passkey/register/finish', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ response, label: 'This device' }),
+      })
+      const result = (await finish.json().catch(() => ({}))) as {
+        error?: string
+      }
+      if (!finish.ok) {
+        setProblem(result.error ?? 'That did not work. Please try again.')
+        return
+      }
+      setAdded(true)
+      setPasskeyNote(
+        'Passkey added. This device can sign you in with your face, finger or screen lock.',
+      )
+    } catch (error) {
+      // A dismissed prompt, a device that cannot do it, a refused origin: all
+      // ordinary answers. The password is already saved either way.
+      setProblem(passkeyMessage(error))
+    } finally {
+      setPasskeyBusy(false)
+    }
+  }
 
   async function submit(event: FormEvent) {
     event.preventDefault()
@@ -1620,6 +1669,11 @@ export function SetPassword({
         setProblem(payload.error ?? 'That did not work. Please try again.')
         return
       }
+      if (offerPasskey) {
+        setSaved(payload.user)
+        setStep('passkey')
+        return
+      }
       onDone(payload.user)
     } catch {
       setProblem('Could not reach the app. Please try again.')
@@ -1627,6 +1681,57 @@ export function SetPassword({
       setBusy(false)
     }
   }
+
+  if (step === 'passkey' && saved)
+    return (
+      <div className="signin">
+        <div className="signin-card">
+          <span className="eyebrow">r-coin</span>
+          <h1>{added ? 'Passkey ready' : 'Sign in faster next time'}</h1>
+          <p className="muted tiny">
+            Your new password is saved and stays the backup way in — it still
+            works on any device, with or without a passkey.
+          </p>
+          {added ? (
+            <>
+              <p className="notice">{passkeyNote}</p>
+              <button className="btn" onClick={() => onDone(saved)}>
+                Open the board
+              </button>
+            </>
+          ) : (
+            <>
+              <p className="tiny muted">
+                A passkey lets this device sign you in with your face, finger or
+                screen lock instead of typing a password. It takes one tap, and
+                you can add more later under House rules → Access.
+              </p>
+              {problem ? (
+                <p role="alert" className="error">
+                  {problem}
+                </p>
+              ) : null}
+              <div className="form-actions">
+                <button
+                  className="btn"
+                  disabled={passkeyBusy}
+                  onClick={() => void addPasskey()}
+                >
+                  {passkeyBusy ? 'Waiting for the device…' : 'Add a passkey'}
+                </button>
+                <button
+                  className="btn btn-ghost"
+                  disabled={passkeyBusy}
+                  onClick={() => onDone(saved)}
+                >
+                  Not now
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    )
 
   return (
     <div className="signin">
@@ -2047,7 +2152,6 @@ export function KidMode({
   const chores = state.chores.filter((chore) => chore.kidId === kid.id)
   // Nobody owns these, so whoever gets there first earns them.
   const extra = state.chores.filter((chore) => chore.kidId === null)
-  const rate = state.rates.find((each) => each.active) ?? null
   const now = useNow(Boolean(state.timers?.length))
   const waiting = new Set(
     state.completions
@@ -2076,7 +2180,6 @@ export function KidMode({
         </div>
         <div className="kidmode-balance">
           <Coins value={kid.balance} large />
-          <Cash coins={kid.balance} rate={rate} />
           <small>r-coins to spend</small>
         </div>
         <button className="btn btn-small btn-ghost" onClick={onExit}>

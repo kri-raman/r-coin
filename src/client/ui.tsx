@@ -5,7 +5,6 @@ import type {
   ChoreTimer,
   Kid,
   LedgerEntry,
-  Rate,
   Recurrence,
 } from '../shared/types'
 
@@ -66,30 +65,6 @@ export const RECURRENCE_LABELS: Record<Recurrence, string> = {
   monthly: 'Monthly',
   quarterly: 'Quarterly',
   annually: 'Yearly',
-}
-
-function money(value: number): string {
-  return value.toLocaleString(undefined, {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })
-}
-
-/** What a pile of r-coins is worth at the active exchange rate. */
-export function Cash({
-  coins,
-  rate,
-}: {
-  coins: number
-  rate?: Rate | null
-}) {
-  if (!rate) return null
-  return (
-    <span className="cash" title={`${rate.label} rate`}>
-      ≈ {rate.currency}
-      {money(coins * rate.multiplier)}
-    </span>
-  )
 }
 
 function whenPhrase(ms: number): string {

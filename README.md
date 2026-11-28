@@ -41,7 +41,9 @@ Runs on Cloudflare Workers with a D1 database.
   those r-coins and records `Money: $24.00` in the ledger.
 - **Exchange rates** — named rates such as "Everyday" or "Vacation", each a
   number of currency units per r-coin (1.00, 1.20, 0.10…). One is in use at a
-  time, and wallets, rewards and the kid view show the cash value at that rate.
+  time, and it is shown in one place only: the kid's **Redeem for money** panel,
+  where the rate and what the wallet is worth in cash belong. Everywhere else the
+  board speaks in r-coins, so a rate change never rewrites the shelves.
 - **On the home screen** — the board installs as an app (web app manifest,
   icons, standalone window) and works with no network: a service worker keeps
   the shell and hashed assets, and a claim a kid makes while offline is held on

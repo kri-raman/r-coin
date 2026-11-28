@@ -18,7 +18,7 @@ import type {
   Reward,
   SessionSummary,
 } from '../shared/types'
-import { Avatar, Cash, Coins, Empty, LedgerList, shortDate, timeAgo } from './ui'
+import { Avatar, Coins, Empty, LedgerList, shortDate, timeAgo } from './ui'
 import type { Send } from './views'
 
 /* ------------------------------------------------------------------ helpers */
@@ -86,7 +86,6 @@ export function GoalTile({
   compact?: boolean
 }) {
   const goal = goalOf(state, kid.id)
-  const rate = state.rates.find((each) => each.active) ?? null
   if (!goal) {
     if (compact) return null
     return (
@@ -140,7 +139,6 @@ export function GoalTile({
               ? `${left} r-coins to go`
               : 'Target reached'}
         </span>
-        <Cash coins={goal.target} rate={rate} />
         <span className="spacer" />
         {askPath && !asked ? (
           <button
@@ -467,7 +465,6 @@ function weekOf(state: AppState): LedgerEntry[] {
 /** The fridge page: what this week cost, what it taught, what it bought. */
 export function RecapTile({ state }: { state: AppState }) {
   const entries = state.ledger.filter((entry) => entry.createdAt >= Date.now() - 7 * DAY)
-  const rate = state.rates.find((each) => each.active) ?? null
   const rows = state.kids.map((kid) => {
     const mine = entries.filter((entry) => entry.kidId === kid.id)
     return {
@@ -516,11 +513,6 @@ export function RecapTile({ state }: { state: AppState }) {
           </tbody>
         </table>
       )}
-      {rate ? (
-        <p className="tiny muted">
-          At the {rate.label} rate the wallets are worth <Cash coins={state.kids.reduce((sum, kid) => sum + kid.balance, 0)} rate={rate} />.
-        </p>
-      ) : null}
     </section>
   )
 }
@@ -906,7 +898,7 @@ export function CashRedeem({
  * The words a browser throws away on purpose. A cancelled prompt is normal, so
  * it reads as a plain note rather than a failure.
  */
-function passkeyMessage(error: unknown): string {
+export function passkeyMessage(error: unknown): string {
   const name = error instanceof Error ? error.name : ''
   if (name === 'NotAllowedError')
     return 'The passkey prompt was dismissed or timed out. Nothing changed.'
