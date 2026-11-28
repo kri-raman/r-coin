@@ -469,8 +469,18 @@ test('schema versions are recorded once and their tables exist', async () => {
     'SELECT version FROM migrations ORDER BY version',
   ).all<{ version: number }>()
   expect((versions.results ?? []).map((row) => Number(row.version))).toEqual([
-    1, 2, 3,
+    1, 2, 3, 4, 5,
   ])
+  const share = await env.DB!.prepare('PRAGMA table_info(share_links)').all<{
+    name: string
+  }>()
+  expect((share.results ?? []).map((row) => row.name)).toContain('token_hash')
+  const settings = await env.DB!.prepare('PRAGMA table_info(settings)').all<{
+    name: string
+  }>()
+  expect((settings.results ?? []).map((row) => row.name)).toContain(
+    'shared_daily',
+  )
   const columns = await env.DB!.prepare('PRAGMA table_info(passkeys)').all<{
     name: string
   }>()

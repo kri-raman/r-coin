@@ -13,6 +13,18 @@ import {
   SignIn,
 } from './views'
 import { HistoryView } from './extras'
+import { SharedBoard } from './panels'
+import { showDeviceNote } from './notify'
+import {
+  askFlush,
+  askQueueCount,
+  claimFrom,
+  flushHeld,
+  holdClaim,
+  looksOffline,
+  onQueue,
+  registerWorker,
+} from './offline'
 import type { Send } from './views'
 import './theme.css'
 import './style.css'
@@ -39,6 +51,7 @@ const normalize = (state: AppState): AppState => ({
   cashOuts: state.cashOuts ?? [],
   timezone: state.timezone ?? 'UTC',
   weekStart: state.weekStart ?? 1,
+  sharedDaily: state.sharedDaily ?? 0,
   photos: Boolean(state.photos),
   kids: (state.kids ?? []).map((kid) => ({
     ...kid,
@@ -84,13 +97,25 @@ function App() {
   const [state, setState] = useState<AppState | null>(null)
   const [tab, setTab] = useState<Tab>('parent')
   const [hashKid, setHashKid] = useState<string | null>(null)
+  const [fridge, setFridge] = useState<string | null>(null)
   const [askingPin, setAskingPin] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [queued, setQueued] = useState(0)
 
-  // The kid view has its own address so a tablet can sit on it.
+  // The kid view and the fridge link each have their own address, so a tablet
+  // can sit on one of them.
   useEffect(() => {
     const sync = () => {
+      const fridgeLink = /^#\/?view\/([A-Za-z0-9_-]{20,80})$/.exec(
+        window.location.hash,
+      )
+      if (fridgeLink) {
+        setFridge(fridgeLink[1]!)
+        setHashKid(null)
+        return
+      }
+      setFridge(null)
       const match = /^#kid\/([A-Za-z0-9-]+)$/.exec(window.location.hash)
       setHashKid(match ? match[1]! : null)
     }
@@ -127,8 +152,38 @@ function App() {
   }, [load])
 
   const send: Send = useCallback(async (path, method = 'POST', body) => {
+    // A claim is the one action worth keeping when the network is gone: the kid
+    // really did the job, so the device holds it and the worker replays it.
+    const fields = (body ?? {}) as { kidId?: unknown; photo?: unknown }
+    const claim =
+      method === 'POST' && typeof fields.kidId === 'string'
+        ? claimFrom(
+            path,
+            fields.kidId,
+            typeof fields.photo === 'string' ? fields.photo : undefined,
+          )
+        : null
+    const hold = () => {
+      if (!claim || !holdClaim(claim)) return false
+      setQueued((count) => count + 1)
+      setNotes((list) =>
+        [
+          {
+            id: `queued-${claim.id}`,
+            tone: 'reward' as const,
+            text: 'Saved on this device. It sends itself when the board is back online.',
+          },
+          ...list,
+        ].slice(0, 3),
+      )
+      return true
+    }
     setBusy(true)
     setError('')
+    if (claim && !navigator.onLine && hold()) {
+      setBusy(false)
+      return true
+    }
     try {
       const result = await request<{ state: AppState }>(path, {
         method,
@@ -138,6 +193,7 @@ function App() {
       setState(normalize(result.state))
       return true
     } catch (e) {
+      if (claim && looksOffline(e) && hold()) return true
       setError(
         e instanceof Error ? e.message : 'That did not work. Please try again.',
       )
@@ -201,6 +257,10 @@ function App() {
         if (prev && who) {
           const fresh = announce(prev, next, who)
           if (fresh.length) {
+            // A nudge on the lock screen, if this device ever allowed one. A
+            // refused permission simply means no nudge: nothing throws.
+            if (document.visibilityState === 'hidden')
+              void showDeviceNote('r-coin', fresh[0]!.text)
             setNotes((current) => [...fresh, ...current].slice(0, 3))
             for (const note of fresh)
               window.setTimeout(() => {
@@ -241,6 +301,30 @@ function App() {
       document.title = BASE_TITLE
     }
   }, [signedIn])
+
+  // The installable app: the worker caches the shell and holds a claim made
+  // with no network until it can be sent.
+  useEffect(() => {
+    void registerWorker()
+    void flushHeld()
+    const stop = onQueue((report) => {
+      setQueued(report.count)
+      if (report.error) setError(report.error)
+      if (report.sent) void load()
+    })
+    const wake = () => {
+      void flushHeld()
+      askFlush()
+      askQueueCount()
+    }
+    window.addEventListener('online', wake)
+    window.addEventListener('focus', wake)
+    return () => {
+      stop()
+      window.removeEventListener('online', wake)
+      window.removeEventListener('focus', wake)
+    }
+  }, [load])
 
   const toasts = notes.length ? (
     <div className="toasts" aria-live="polite">
@@ -294,6 +378,14 @@ function App() {
           <p className="muted">Loading the board…</p>
         </main>
       </div>
+    )
+
+  // The fridge link is public: no session, no board state, nothing to approve.
+  if (fridge)
+    return (
+      <>
+        <SharedBoard token={fridge} />
+      </>
     )
 
   if (!user) {
@@ -395,6 +487,7 @@ function App() {
           send={send}
           busy={busy}
           photos={state.photos}
+          queued={queued}
           exitLabel={user.role === 'kid' ? 'Grown-ups' : 'Done'}
           onExit={() => {
             if (user.role === 'kid') setAskingPin(true)

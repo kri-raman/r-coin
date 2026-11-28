@@ -34,6 +34,7 @@ const empty = (): AppState => ({
   timers: [],
   timezone: 'UTC',
   weekStart: 1,
+  sharedDaily: 0,
   photos: false,
 })
 

@@ -42,6 +42,13 @@ Runs on Cloudflare Workers with a D1 database.
 - **Exchange rates** — named rates such as "Everyday" or "Vacation", each a
   number of currency units per r-coin (1.00, 1.20, 0.10…). One is in use at a
   time, and wallets, rewards and the kid view show the cash value at that rate.
+- **On the home screen** — the board installs as an app (web app manifest,
+  icons, standalone window) and works with no network: a service worker keeps
+  the shell and hashed assets, and a claim a kid makes while offline is held on
+  the device and replayed when the connection returns. Each queued claim carries
+  an id made on the device and the Worker stores one row per id, so a replay is
+  never recorded twice and never pays twice. iOS has no Background Sync, so the
+  replay happens the next time the app is open and online.
 - **Kid view** — `#kid/<id>` is a full-screen board to hand to a child: their
   balance, their jobs with a big "I did it!" button, the reward shelf, and their
   own coin history.
@@ -51,6 +58,31 @@ Runs on Cloudflare Workers with a D1 database.
   that reward, so once the wallet covers it the goal grows an **Ask for it**
   button: the request lands on the parent's approvals list, notifies them, and
   their "Hand it over" is the acknowledgement that spends the coins.
+- **Nudges** — a grown-up can let the board send a device notification when a
+  job is waiting or an approval landed. The permission is optional and asked for
+  once, in **House rules → Access**, which always says what the device decided.
+  A refused permission is an ordinary answer, not an error: there is no crash,
+  no repeated prompt and no console noise, and the in-page notes behave exactly
+  as before. A browser without notifications says so in one line.
+- **Fridge link** — one read-only link per household showing first names,
+  wallets, streaks, the jobs on the board and how many things wait for a
+  grown-up. It needs no sign-in, cannot claim, approve or spend, stores only a
+  hash of the token, and can be switched off (which kills it immediately).
+- **Coin corrections** — a grown-up can add or take r-coins for a reason that is
+  not a chore ("bonus for the car wash", "put back a mistake"). It is a ledger
+  row like any other, refused if it would take a wallet below zero.
+- **A fair share of "anyone" jobs** — the house can cap how many shared jobs one
+  kid may take up to per day, so nobody sweeps the whole board before breakfast.
+- **Backup and restore** — every row the board owns downloads as one JSON file,
+  and putting it back replaces the board. Logins and passkeys are never in it.
+  A restore must be confirmed first, because it throws the current board away.
+- **Devices** — a parent can list the signed-in sessions for the account and end
+  any one of them from the tablet that is still trusted.
+- **Starter list** — the chores tab offers a ready-made list (bed, table, pet,
+  reading with a timer, bins, the car…) that a parent drops on the board with
+  one tap, for a kid or for "anyone".
+- **Reachable by keyboard** — a skip link, visible focus rings on every control
+  and a reduced-motion preference that turns animation off.
 - **Streaks and breaks** — the kid board counts days in a row with an approval,
   and a parent can pause a kid's chores for a week (a holiday should not break
   the streak or pile up overdue jobs).
@@ -183,7 +215,14 @@ fallback never applies on a hosted origin or to incomplete sign-in config.
 - `src/client/main.tsx` — the app shell, session handling and tabs.
 - `src/client/views.tsx` — board, reward shelf, kids and the kid view.
 - `src/client/extras.tsx` — goals, streaks, breaks, history/CSV, the weekly
-  recap, the house clock, co-parent invites and photo shrinking.
+  recap, the house clock, co-parent invites, photo shrinking, the device-nudge
+  panel and the session list.
+- `src/client/panels.tsx` — backup/restore, the fridge link, the shared-job
+  limit, the starter chore list, coin corrections and the public fridge page.
+- `src/client/notify.ts` — notification permission and sending, written so a
+  refusal or an unsupported browser returns `false` instead of throwing.
+- `public/sw.js` — the shell/asset cache, the offline claim queue and the
+  `push` listener kept for a future push service.
 - `src/client/ui.tsx` — avatars, r-coin chips, ledger list.
 - `src/client/style.css` — design tokens (warm ochre accent, Bricolage
   Grotesque + Source Sans 3) and the bento grid that reflows 12 → 6 → 2 tracks.
@@ -225,6 +264,23 @@ derive the canonical origin from a request Host. Private routes authenticate
 every request, key records by `sub`, reject foreign-origin mutations and return
 private/no-store responses.
 
+## GitHub Actions and your own Cloudflare
+
+`.github/workflows/ci.yml` runs the same checks on every push and pull request:
+`bun install --frozen-lockfile`, `bun run typecheck`, `bun run test`, `bun run
+build`. Nothing is deployed from it.
+
+`.github/workflows/deploy.yml` is manual (`workflow_dispatch`) and pushes the
+board to your own Cloudflare account. Add two repository secrets first:
+
+- `CLOUDFLARE_API_TOKEN` — a token with *Edit Cloudflare Workers*, D1 and R2.
+- `CLOUDFLARE_ACCOUNT_ID` — from the Cloudflare dashboard.
+
+It builds through `wrangler.jsonc`, which also carries the `r-coin` D1 database
+id. Run `wrangler d1 create r-coin` once and put that id there if you use a
+different account. Photo proof stays optional: create the bucket, bind it as
+`FILES`, and the app grows the button.
+
 ## Verify before publishing
 
 `bun test` runs against a real local D1 database through Miniflare: it covers the
@@ -232,6 +288,8 @@ approval payout, double-approval protection, redemption spending, overdraft
 refusal, two-family isolation, signed-out refusals, origin checks and validation,
 plus the house clock, goals and breaks, undo/history/CSV, reward limits, photo
 proof and co-parent invites.
+It also covers coin corrections, backup/restore, the fridge link, the shared-job
+cap and the v5 schema.
 `tests/passkeys.test.ts` drives WebAuthn with a software authenticator that makes
 real P-256 keys, so enrolment, sign-in, replay, expiry, wrong-origin,
 missing-user-verification, unknown-credential, password-gated removal, disable

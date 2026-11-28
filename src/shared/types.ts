@@ -174,6 +174,8 @@ export type AppState = {
   timezone: string
   /** 0 (Sunday) to 6 (Saturday): the day a repeating week starts on. */
   weekStart: number
+  /** How many "anyone" jobs one kid may take per day; 0 means no limit. */
+  sharedDaily: number
   /** Whether this worker can store the photos kids send with a claim. */
   photos: boolean
 }
@@ -226,6 +228,24 @@ export type ParentSummary = {
   mustReset: boolean
   disabled: boolean
   lastLoginAt: number | null
+}
+
+/** One device signed in to this account, for Setup → Access. */
+export type SessionSummary = {
+  id: string
+  createdAt: number
+  expiresAt: number
+  /** True for the session making the request. */
+  current: boolean
+}
+
+/** What a read-only fridge link shows: first names and totals, no logins. */
+export type ViewBoard = {
+  label: string
+  sharedAt: number
+  kids: { name: string; balance: number; streak: number; paused: boolean }[]
+  chores: { title: string; coins: number; recurrence: Recurrence }[]
+  waiting: number
 }
 
 /** One invited parent, as the app admin sees them. */

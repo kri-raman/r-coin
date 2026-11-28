@@ -41,11 +41,20 @@ import {
   PasskeyPanel,
   RecentPayouts,
   SafeAdmin,
+  NotificationPanel,
   SafeTile,
+  SessionsPanel,
   shrinkPhoto,
   StreakChip,
   ThemePicker,
 } from './extras'
+import {
+  AdjustCoins,
+  BackupPanel,
+  SharePanel,
+  SharedJobLimit,
+  StarterChores,
+} from './panels'
 
 export type Send = (
   path: string,
@@ -380,14 +389,26 @@ export function SetupPanel({ state, send, busy }: ViewProps) {
         ))}
       </div>
 
-      {tab === 'chores' && <ChoresTab state={state} send={send} busy={busy} />}
+      {tab === 'chores' && (
+        <>
+          <StarterChores state={state} send={send} busy={busy} />
+          <ChoresTab state={state} send={send} busy={busy} />
+        </>
+      )}
       {tab === 'rewards' && (
         <RewardsView state={state} send={send} busy={busy} />
       )}
       {tab === 'exchange' && (
         <RatePanel rates={state.rates} send={send} busy={busy} />
       )}
-      {tab === 'access' && <AccessTab state={state} />}
+      {tab === 'access' && (
+        <>
+          <AccessTab state={state} />
+          <h3 className="foot-h">Nudges on this device</h3>
+          <NotificationPanel />
+          <SessionsPanel />
+        </>
+      )}
       {tab === 'house' && (
         <div className="settings">
           <h3 className="foot-h">Look</h3>
@@ -396,6 +417,12 @@ export function SetupPanel({ state, send, busy }: ViewProps) {
           <HouseClockTab state={state} send={send} busy={busy} />
           <h3 className="foot-h">Other grown-ups</h3>
           <CoParentPanel busy={busy} />
+          <h3 className="foot-h">Anyone jobs</h3>
+          <SharedJobLimit state={state} send={send} busy={busy} />
+          <h3 className="foot-h">Fridge link</h3>
+          <SharePanel />
+          <h3 className="foot-h">Backup</h3>
+          <BackupPanel send={send} busy={busy} />
         </div>
       )}
     </section>
@@ -1040,6 +1067,7 @@ export function KidsView({ state, send, busy }: ViewProps) {
                   <>
                     <LedgerList entries={entries} />
                     <div className="chore-tools">
+                      <AdjustCoins kid={kid} send={send} busy={busy} />
                       <button className="link" onClick={() => setEditingId(kid.id)}>
                         Edit
                       </button>
@@ -2001,6 +2029,7 @@ export function KidMode({
   send,
   busy,
   photos = false,
+  queued = 0,
   exitLabel = 'Done',
   onExit,
 }: {
@@ -2009,6 +2038,8 @@ export function KidMode({
   send: Send
   busy: boolean
   photos?: boolean
+  /** Claims saved on this device, waiting for the network to come back. */
+  queued?: number
   exitLabel?: string
   onExit: () => void
 }) {
@@ -2052,6 +2083,14 @@ export function KidMode({
           {exitLabel}
         </button>
       </header>
+
+      {queued ? (
+        <p className="offline-note" role="status">
+          {queued === 1 ? '1 job is' : `${queued} jobs are`} saved on this
+          device. {queued === 1 ? 'It sends' : 'They send'} itself when the board
+          is back online.
+        </p>
+      ) : null}
 
       <div className="kidmode-top">
         <section className="section kidmode-goal">

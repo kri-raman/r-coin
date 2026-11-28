@@ -40,7 +40,7 @@ test('every household route in the worker is declared in the policy table', asyn
     ...source.matchAll(/app\.(get|post|patch|delete)\('(\/api\/app[^']*)'/g),
   ].map((match) => `${match[1]!.toUpperCase()} ${match[2]!}`)
 
-  expect(routes.length).toBe(37)
+  expect(routes.length).toBe(43)
   const missing = routes.filter((route) => !declared.has(route))
   expect(missing).toEqual([])
   // And the table never promises a route that does not exist.

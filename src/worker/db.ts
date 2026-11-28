@@ -269,6 +269,23 @@ const passkeyTables = [
   `CREATE INDEX IF NOT EXISTS webauthn_challenges_expiry ON webauthn_challenges(expires_at)`,
 ]
 
+/** Version 5: shared-job limits, and the read-only fridge link. */
+const shareTables = [
+  `CREATE TABLE IF NOT EXISTS share_links (
+    owner_sub TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT 'Our board',
+    created_at INTEGER NOT NULL
+  )`,
+]
+
+/** Version 4: a claim queued offline carries the browser's own id, so a replay
+ * can never record (or pay) the same job twice. */
+const claimKey = [
+  `CREATE UNIQUE INDEX IF NOT EXISTS completions_client
+    ON completions(owner_sub, client_id) WHERE client_id IS NOT NULL`,
+]
+
 /**
  * Ordered schema versions. Each `up` must be safe to run twice, because a
  * database may already contain the tables from a build before versioning.
@@ -299,6 +316,22 @@ export const MIGRATIONS: {
     up: async (db) => {
       await addColumn(db, 'settings', 'safe_rate', 'REAL NOT NULL DEFAULT 1')
       await db.batch(safeTables.map((sql) => db.prepare(sql)))
+    },
+  },
+  {
+    version: 4,
+    name: 'claim keys for offline replays',
+    up: async (db) => {
+      await addColumn(db, 'completions', 'client_id', 'TEXT')
+      await db.batch(claimKey.map((sql) => db.prepare(sql)))
+    },
+  },
+  {
+    version: 5,
+    name: 'shared job limits and fridge links',
+    up: async (db) => {
+      await addColumn(db, 'settings', 'shared_daily', 'INTEGER NOT NULL DEFAULT 0')
+      await db.batch(shareTables.map((sql) => db.prepare(sql)))
     },
   },
 ]
@@ -699,17 +732,19 @@ export async function loadState(
   const now = Date.now()
   const setting = await db
     .prepare(
-      'SELECT timezone, week_start, safe_rate FROM settings WHERE owner_sub = ?',
+      'SELECT timezone, week_start, safe_rate, shared_daily FROM settings WHERE owner_sub = ?',
     )
     .bind(owner)
     .first<{
       timezone: string | null
       week_start: number | null
       safe_rate: number | null
+      shared_daily: number | null
     }>()
   const timezone = setting?.timezone || 'UTC'
   const weekStart = Number(setting?.week_start ?? 1)
   const safeRate = Number(setting?.safe_rate ?? 1)
+  const sharedDaily = Number(setting?.shared_daily ?? 0)
   const offset = tzOffsetMinutes(timezone, now)
   const results = await db.batch([
     db
@@ -868,8 +903,221 @@ export async function loadState(
     timers: rows<TimerRow>(9).map(mapTimer),
     timezone,
     weekStart,
+    sharedDaily,
     photos: Boolean(options.photos),
   }
+}
+
+/**
+ * A backup is every row this household owns, plus its settings. It never
+ * contains accounts, sessions or passkeys: restoring a board must not move a
+ * login or a credential to another household.
+ */
+export const BACKUP_TABLES: { table: string; columns: string[] }[] = [
+  {
+    table: 'kids',
+    columns: ['id', 'name', 'color', 'paused_until', 'created_at'],
+  },
+  {
+    table: 'chores',
+    columns: [
+      'id',
+      'kid_id',
+      'title',
+      'note',
+      'coins',
+      'active',
+      'recurrence',
+      'minutes',
+      'created_at',
+    ],
+  },
+  {
+    table: 'completions',
+    columns: [
+      'id',
+      'chore_id',
+      'kid_id',
+      'title',
+      'coins',
+      'status',
+      'photo_key',
+      'created_at',
+      'decided_at',
+    ],
+  },
+  {
+    table: 'rewards',
+    columns: ['id', 'title', 'emoji', 'cost', 'per_month', 'created_at'],
+  },
+  {
+    table: 'redemptions',
+    columns: [
+      'id',
+      'reward_id',
+      'kid_id',
+      'title',
+      'emoji',
+      'cost',
+      'status',
+      'created_at',
+      'decided_at',
+    ],
+  },
+  {
+    table: 'ledger',
+    columns: ['id', 'kid_id', 'amount', 'kind', 'reason', 'created_at'],
+  },
+  {
+    table: 'goals',
+    columns: ['id', 'kid_id', 'reward_id', 'title', 'target', 'created_at', 'done_at'],
+  },
+  {
+    table: 'rates',
+    columns: ['id', 'label', 'currency', 'multiplier', 'active', 'created_at'],
+  },
+  {
+    table: 'timers',
+    columns: ['chore_id', 'kid_id', 'started_at', 'minutes'],
+  },
+  {
+    table: 'safe_deposits',
+    columns: ['id', 'kid_id', 'amount', 'rate', 'created_at', 'released_at'],
+  },
+  {
+    table: 'cash_outs',
+    columns: [
+      'id',
+      'kid_id',
+      'coins',
+      'amount',
+      'currency',
+      'rate',
+      'label',
+      'status',
+      'created_at',
+      'decided_at',
+    ],
+  },
+]
+
+const BACKUP_SETTINGS = ['timezone', 'week_start', 'safe_rate', 'shared_daily']
+
+/** Every row this household owns, ready to be written to a JSON file. */
+export async function backupHousehold(
+  db: D1Database,
+  owner: string,
+): Promise<{
+  version: number
+  exportedAt: number
+  settings: Record<string, unknown> | null
+  tables: Record<string, Record<string, unknown>[]>
+}> {
+  const tables: Record<string, Record<string, unknown>[]> = {}
+  for (const { table } of BACKUP_TABLES) {
+    const rows = await db
+      .prepare(`SELECT * FROM ${table} WHERE owner_sub = ?`)
+      .bind(owner)
+      .all<Record<string, unknown>>()
+    tables[table] = (rows.results ?? []).map((row) => {
+      const copy: Record<string, unknown> = {}
+      for (const [key, value] of Object.entries(row))
+        if (key !== 'owner_sub' && key !== 'client_id') copy[key] = value
+      return copy
+    })
+  }
+  const settings = await db
+    .prepare(
+      `SELECT ${BACKUP_SETTINGS.join(', ')} FROM settings WHERE owner_sub = ?`,
+    )
+    .bind(owner)
+    .first<Record<string, unknown>>()
+  return {
+    version: 1,
+    exportedAt: Date.now(),
+    settings: settings ?? null,
+    tables,
+  }
+}
+
+/** A value that can go into a SQLite column without surprising it. */
+function cellValue(value: unknown): string | number | null {
+  if (value === null || value === undefined) return null
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (typeof value === 'boolean') return value ? 1 : 0
+  if (typeof value === 'string') return value.slice(0, 500)
+  return null
+}
+
+/**
+ * Replace this household's board with a backup. Accounts, sessions and
+ * passkeys are untouched, and every row is re-keyed to the household doing the
+ * restoring, so a board can move between deployments.
+ */
+export async function restoreHousehold(
+  db: D1Database,
+  owner: string,
+  backup: { settings?: unknown; tables?: unknown },
+): Promise<{ restored: Record<string, number>; settings: boolean }> {
+  const restored: Record<string, number> = {}
+  const tables =
+    backup.tables && typeof backup.tables === 'object'
+      ? (backup.tables as Record<string, unknown>)
+      : {}
+  for (const { table, columns } of BACKUP_TABLES) {
+    const rows = Array.isArray(tables[table]) ? (tables[table] as unknown[]) : []
+    await db.prepare(`DELETE FROM ${table} WHERE owner_sub = ?`).bind(owner).run()
+    const keep = rows.slice(0, 20_000)
+    const placeholders = columns.map(() => '?').join(', ')
+    const statement = db.prepare(
+      `INSERT OR REPLACE INTO ${table} (owner_sub, ${columns.join(', ')})
+      VALUES (?, ${placeholders})`,
+    )
+    let written = 0
+    // D1 takes a batch per call; chunk so a big ledger still restores.
+    for (let start = 0; start < keep.length; start += 50) {
+      const chunk = keep.slice(start, start + 50)
+      const writes = chunk
+        .filter((row): row is Record<string, unknown> => Boolean(row) && typeof row === 'object')
+        .map((row) => statement.bind(owner, ...columns.map((column) => cellValue(row[column]))))
+      if (!writes.length) continue
+      try {
+        await db.batch(writes)
+        written += writes.length
+      } catch {
+        // A malformed row is skipped rather than failing the whole restore.
+      }
+    }
+    restored[table] = written
+  }
+  const settings =
+    backup.settings && typeof backup.settings === 'object'
+      ? (backup.settings as Record<string, unknown>)
+      : null
+  let wroteSettings = false
+  if (settings) {
+    await db
+      .prepare('INSERT OR IGNORE INTO settings (owner_sub, seeded_at) VALUES (?, ?)')
+      .bind(owner, Date.now())
+      .run()
+    await db
+      .prepare(
+        `UPDATE settings SET timezone = COALESCE(?, timezone),
+          week_start = COALESCE(?, week_start),
+          safe_rate = COALESCE(?, safe_rate),
+          shared_daily = COALESCE(?, shared_daily) WHERE owner_sub = ?`,
+      )
+      .bind(
+        cellValue(settings.timezone),
+        cellValue(settings.week_start),
+        cellValue(settings.safe_rate),
+        cellValue(settings.shared_daily),
+        owner,
+      )
+      .run()
+    wroteSettings = true
+  }
+  return { restored, settings: wroteSettings }
 }
 
 /** The starter board: every schedule the app supports, shown once. */

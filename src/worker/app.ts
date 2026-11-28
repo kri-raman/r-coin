@@ -71,6 +71,7 @@ import {
   utf8,
 } from './passkeys'
 import {
+  backupHousehold,
   balanceOf,
   bootstrap,
   ensureSchema,
@@ -78,6 +79,7 @@ import {
   monthStart,
   nextDueAt,
   RECURRENCES,
+  restoreHousehold,
   safeValue,
   tzOffsetMinutes,
 } from './db'
@@ -246,9 +248,15 @@ export function createApp(authenticate: Authenticate = currentUser) {
     '/api/app/chores/:id/complete',
     bodyLimit({ maxSize: MAX_PHOTO_BYTES + 200_000, onError: tooBig }),
   )
+  // A restore carries a whole board, so it gets its own, larger ceiling.
+  app.use(
+    '/api/app/restore',
+    bodyLimit({ maxSize: 6_000_000, onError: tooBig }),
+  )
   app.use('/api/*', async (c, next) => {
     if (/^\/api\/app\/chores\/[^/]+\/complete$/.test(c.req.path))
       return next()
+    if (c.req.path === '/api/app/restore') return next()
     return bodyLimit({ maxSize: 16 * 1024, onError: tooBig })(c, next)
   })
   app.get('/api/session', async (c) =>
@@ -1370,7 +1378,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
   /** A kid (or a parent) says the job is done. Coins are only paid on approval. */
   app.post('/api/app/chores/:id/complete', async (c) => {
     const body = readBody(await c.req.json().catch(() => null))
-    if (!body || !onlyKeys(body, ['kidId', 'photo']))
+    if (!body || !onlyKeys(body, ['kidId', 'photo', 'clientId']))
       return bad(c, 'Say which kid did the chore.')
     const kidId = readId(body.kidId)
     if (!kidId) return bad(c, 'Say which kid did the chore.')
@@ -1378,6 +1386,24 @@ export function createApp(authenticate: Authenticate = currentUser) {
     if (!canTouchKid(c.get('user'), kidId)) return c.json(NOT_YOURS, 403)
     const db = c.get('db')
     const owner = c.get('user').sub
+    // A claim queued on a device that was offline may be sent twice: once when
+    // the network returns and once by a retry. The browser's own id makes the
+    // second arrival a no-op, so nothing is recorded or paid twice.
+    const clientId =
+      body.clientId === undefined || body.clientId === null
+        ? null
+        : readId(body.clientId)
+    if (body.clientId !== undefined && body.clientId !== null && !clientId)
+      return bad(c, 'That job could not be read. Try again.')
+    const sameClaim = clientId
+      ? await db
+          .prepare(
+            'SELECT id FROM completions WHERE owner_sub = ? AND client_id = ?',
+          )
+          .bind(owner, clientId)
+          .first()
+      : null
+    if (sameClaim) return fresh(c)
     const chore = await db
       .prepare(
         'SELECT id, kid_id, title, coins, recurrence, minutes FROM chores WHERE id = ? AND owner_sub = ? AND active = 1',
@@ -1406,9 +1432,15 @@ export function createApp(authenticate: Authenticate = currentUser) {
       return bad(c, 'The chores are on a break. A grown-up can start them again.')
     // Days and weeks follow the house clock, not a rolling 24 hours.
     const setting = await db
-      .prepare('SELECT timezone, week_start FROM settings WHERE owner_sub = ?')
+      .prepare(
+        'SELECT timezone, week_start, shared_daily FROM settings WHERE owner_sub = ?',
+      )
       .bind(owner)
-      .first<{ timezone: string | null; week_start: number | null }>()
+      .first<{
+        timezone: string | null
+        week_start: number | null
+        shared_daily: number | null
+      }>()
     const offset = tzOffsetMinutes(setting?.timezone || 'UTC', Date.now())
     const weekStart = Number(setting?.week_start ?? 1)
     // A scheduled chore pays once per period, agreed when it was set up.
@@ -1442,6 +1474,28 @@ export function createApp(authenticate: Authenticate = currentUser) {
       .first()
     if (waiting)
       return bad(c, 'That chore is already waiting for a parent to approve it.')
+    // A shared job is first-come, so one kid could sweep the whole board. The
+    // house can cap how many "anyone" jobs each kid takes in a day.
+    const sharedDaily = Number(setting?.shared_daily ?? 0)
+    if (!chore.kid_id && sharedDaily > 0) {
+      const dayStart =
+        Math.floor((Date.now() + offset * 60_000) / 86_400_000) * 86_400_000 -
+        offset * 60_000
+      const taken = await db
+        .prepare(
+          `SELECT COUNT(*) AS total FROM completions c
+          JOIN chores ch ON ch.id = c.chore_id
+          WHERE c.owner_sub = ? AND c.kid_id = ? AND ch.kid_id IS NULL
+            AND c.created_at >= ?`,
+        )
+        .bind(owner, kidId, dayStart)
+        .first<{ total: number }>()
+      if (Number(taken?.total ?? 0) >= sharedDaily)
+        return bad(
+          c,
+          `That is ${sharedDaily} shared job${sharedDaily === 1 ? '' : 's'} today. Someone else can take this one.`,
+        )
+    }
     // A timed chore must be timed: the kid starts the timer, and only a timer
     // that has actually run its minutes unlocks the claim.
     if (chore.minutes > 0) {
@@ -1478,8 +1532,8 @@ export function createApp(authenticate: Authenticate = currentUser) {
     const statements = [
       db
         .prepare(
-          `INSERT INTO completions (id, owner_sub, chore_id, kid_id, title, coins, status, photo_key, created_at, decided_at)
-          VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL)`,
+          `INSERT INTO completions (id, owner_sub, chore_id, kid_id, title, coins, status, photo_key, client_id, created_at, decided_at)
+          VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, NULL)`,
         )
         .bind(
           completionId,
@@ -1489,6 +1543,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
           chore.title,
           chore.coins,
           photoKey,
+          clientId,
           Date.now(),
         ),
       db
@@ -1497,7 +1552,21 @@ export function createApp(authenticate: Authenticate = currentUser) {
         )
         .bind(owner, chore.id, kidId),
     ]
-    await db.batch(statements)
+    try {
+      await db.batch(statements)
+    } catch (error) {
+      // The same queued claim can arrive twice at once. The unique index lets
+      // one insert win; the loser answers with the board that already changed.
+      const raced = clientId
+        ? await db
+            .prepare(
+              'SELECT id FROM completions WHERE owner_sub = ? AND client_id = ?',
+            )
+            .bind(owner, clientId)
+            .first()
+        : null
+      if (!raced) throw error
+    }
     return fresh(c)
   })
 
@@ -1944,7 +2013,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
   /** The calendar the board counts days and weeks in. */
   app.patch('/api/app/settings', async (c) => {
     const body = readBody(await c.req.json().catch(() => null))
-    if (!body || !onlyKeys(body, ['timezone', 'weekStart']))
+    if (!body || !onlyKeys(body, ['timezone', 'weekStart', 'sharedDaily']))
       return bad(c, 'Send a timezone and the first day of the week.')
     const timezone =
       body.timezone === undefined ? undefined : readText(body.timezone, 60)
@@ -1962,7 +2031,17 @@ export function createApp(authenticate: Authenticate = currentUser) {
       body.weekStart === undefined ? undefined : readInt(body.weekStart, 0, 6)
     if (weekStart === null)
       return bad(c, 'Pick the day of the week that starts the week.')
-    if (timezone === undefined && weekStart === undefined)
+    const sharedDaily =
+      body.sharedDaily === undefined
+        ? undefined
+        : readInt(body.sharedDaily, 0, 20)
+    if (sharedDaily === null)
+      return bad(c, 'A shared-job limit is a whole number from 0 to 20.')
+    if (
+      timezone === undefined &&
+      weekStart === undefined &&
+      sharedDaily === undefined
+    )
       return bad(c, 'Nothing to change.')
     const db = c.get('db')
     const owner = c.get('user').sub
@@ -1973,9 +2052,10 @@ export function createApp(authenticate: Authenticate = currentUser) {
     await db
       .prepare(
         `UPDATE settings SET timezone = COALESCE(?, timezone),
-          week_start = COALESCE(?, week_start) WHERE owner_sub = ?`,
+          week_start = COALESCE(?, week_start),
+          shared_daily = COALESCE(?, shared_daily) WHERE owner_sub = ?`,
       )
-      .bind(timezone ?? null, weekStart ?? null, owner)
+      .bind(timezone ?? null, weekStart ?? null, sharedDaily ?? null, owner)
       .run()
     return fresh(c)
   })
@@ -2519,6 +2599,200 @@ export function createApp(authenticate: Authenticate = currentUser) {
         'Cache-Control': 'private, max-age=600',
       },
     })
+  })
+
+  // ------------------------------------------------------ grown-up extras
+
+  /** A coin correction that is not a chore: "bonus", "put back a mistake". */
+  app.post('/api/app/adjust', async (c) => {
+    if (!sameOrigin(c))
+      return c.json({ error: 'Cross-origin request refused.' }, 403)
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['kidId', 'amount', 'reason']))
+      return bad(c, 'Send a kid, an amount and a reason.')
+    const kidId = readId(body.kidId)
+    const amount = readInt(body.amount, -500, 500)
+    const reason = readText(body.reason, 60)
+    if (!kidId || amount === null || amount === 0 || !reason)
+      return bad(c, 'A correction needs a kid, a whole amount and a reason.')
+    const db = c.get('db')
+    const owner = c.get('user').sub
+    if (!(await ownsKid(db, owner, kidId)))
+      return bad(c, 'That kid could not be found.')
+    const wallet = await balanceOf(db, owner, kidId)
+    if (wallet + amount < 0)
+      return bad(c, 'That would take the wallet below zero.')
+    await db
+      .prepare(
+        `INSERT INTO ledger (id, owner_sub, kid_id, amount, kind, reason, created_at)
+        VALUES (?, ?, ?, ?, 'adjust', ?, ?)`,
+      )
+      .bind(crypto.randomUUID(), owner, kidId, amount, reason, Date.now())
+      .run()
+    return fresh(c)
+  })
+
+  /** Every row this board owns, as a JSON file the parent can keep. */
+  app.get('/api/app/backup', async (c) => {
+    const backup = await backupHousehold(c.get('db'), c.get('user').sub)
+    return c.body(JSON.stringify(backup, null, 2), 200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="r-coin-backup.json"',
+    })
+  })
+
+  /** Put a backup back. The board is replaced; logins and passkeys are not. */
+  app.post('/api/app/restore', async (c) => {
+    if (!sameOrigin(c))
+      return c.json({ error: 'Cross-origin request refused.' }, 403)
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['backup', 'confirm']))
+      return bad(c, 'Send a backup and confirm the restore.')
+    if (body.confirm !== true)
+      return bad(c, 'A restore replaces this board. Confirm it first.')
+    const backup = readBody(body.backup)
+    if (!backup || !readBody(backup.tables))
+      return bad(c, 'That file is not an r-coin backup.')
+    const db = c.get('db')
+    const owner = c.get('user').sub
+    const result = await restoreHousehold(db, owner, {
+      settings: backup.settings,
+      tables: backup.tables,
+    })
+    return c.json({
+      state: await loadState(db, owner, { photos: Boolean(c.env.FILES) }),
+      restored: result.restored,
+    })
+  })
+
+  /** The read-only link on the fridge: create, look at, or switch off. */
+  app.get('/api/app/share', async (c) => {
+    const row = await c
+      .get('db')
+      .prepare('SELECT created_at FROM share_links WHERE owner_sub = ?')
+      .bind(c.get('user').sub)
+      .first<{ created_at: number }>()
+    return c.json({
+      active: Boolean(row),
+      createdAt: row ? Number(row.created_at) : null,
+    })
+  })
+
+  app.post('/api/app/share', async (c) => {
+    if (!sameOrigin(c))
+      return c.json({ error: 'Cross-origin request refused.' }, 403)
+    const db = c.get('db')
+    const owner = c.get('user').sub
+    const household = await db
+      .prepare('SELECT name FROM households WHERE id = ?')
+      .bind(owner)
+      .first<{ name: string }>()
+    // A long random token, stored only as a hash: the link is the only copy.
+    const token = `${crypto.randomUUID()}${crypto.randomUUID()}`.replace(/-/g, '')
+    await db
+      .prepare(
+        `INSERT INTO share_links (owner_sub, token_hash, label, created_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(owner_sub) DO UPDATE SET token_hash = excluded.token_hash,
+          label = excluded.label, created_at = excluded.created_at`,
+      )
+      .bind(owner, await hashToken(token), household?.name ?? 'Our board', Date.now())
+      .run()
+    return c.json({ url: `/view/${token}`, createdAt: Date.now() })
+  })
+
+  app.delete('/api/app/share', async (c) => {
+    if (!sameOrigin(c))
+      return c.json({ error: 'Cross-origin request refused.' }, 403)
+    await c
+      .get('db')
+      .prepare('DELETE FROM share_links WHERE owner_sub = ?')
+      .bind(c.get('user').sub)
+      .run()
+    return c.json({ ok: true })
+  })
+
+  /**
+   * A fridge link. No session, no logins, no coin history: first names,
+   * wallets, today's jobs and how many things wait for a grown-up.
+   */
+  app.get('/api/view/:token', async (c) => {
+    const token = c.req.param('token')
+    if (!/^[A-Za-z0-9_-]{20,80}$/.test(token))
+      return c.json({ error: 'That link is not valid.' }, 404)
+    const db = c.env.DB
+    if (!db)
+      return c.json(
+        { error: 'This app is still being set up. Please try again later.' },
+        503,
+      )
+    await ensureSchema(db)
+    const link = await db
+      .prepare('SELECT owner_sub, label, created_at FROM share_links WHERE token_hash = ?')
+      .bind(await hashToken(token))
+      .first<{ owner_sub: string; label: string; created_at: number }>()
+    if (!link) return c.json({ error: 'That link is not valid.' }, 404)
+    const state = await loadState(db, link.owner_sub)
+    return c.json({
+      board: {
+        label: link.label,
+        sharedAt: Number(link.created_at),
+        kids: state.kids.map((kid) => ({
+          name: kid.name,
+          balance: kid.balance,
+          streak: kid.streak,
+          paused: kid.pausedUntil > Date.now(),
+        })),
+        chores: state.chores.map((chore) => ({
+          title: chore.title,
+          coins: chore.coins,
+          recurrence: chore.recurrence,
+        })),
+        waiting: state.completions.length + state.redemptions.length,
+      },
+    })
+  })
+
+  /** Every device signed in to this account, and a way to end one. */
+  app.get('/api/auth/sessions', async (c) => {
+    const db = c.env.DB
+    if (!db) return c.json(noDatabase, 503)
+    const user = await who(c)
+    if (!user) return c.json({ error: 'Sign in required.' }, 401)
+    if (user.role !== 'parent' || !user.accountId)
+      return c.json(notAllowed, 403)
+    const rows = await db
+      .prepare(
+        `SELECT id, created_at, expires_at FROM sessions
+        WHERE account_id = ? AND expires_at > ?
+        ORDER BY created_at DESC LIMIT 25`,
+      )
+      .bind(user.accountId, Date.now())
+      .all<{ id: string; created_at: number; expires_at: number }>()
+    return c.json({
+      sessions: (rows.results ?? []).map((row) => ({
+        id: row.id,
+        createdAt: Number(row.created_at),
+        expiresAt: Number(row.expires_at),
+        current: row.id === user.sessionId,
+      })),
+    })
+  })
+
+  app.delete('/api/auth/sessions/:id', async (c) => {
+    if (!sameOrigin(c))
+      return c.json({ error: 'Cross-origin request refused.' }, 403)
+    const db = c.env.DB
+    if (!db) return c.json(noDatabase, 503)
+    const user = await who(c)
+    if (!user) return c.json({ error: 'Sign in required.' }, 401)
+    if (user.role !== 'parent' || !user.accountId)
+      return c.json(notAllowed, 403)
+    await db
+      .prepare('DELETE FROM sessions WHERE id = ? AND account_id = ?')
+      .bind(c.req.param('id'), user.accountId)
+      .run()
+    return c.json({ ok: true })
   })
 
   app.notFound((c) =>

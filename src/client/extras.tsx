@@ -2,7 +2,13 @@ import {
   browserSupportsWebAuthn,
   startRegistration,
 } from '@simplewebauthn/browser'
-import { useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import {
+  notificationPermission,
+  requestNotifications,
+  showDeviceNote,
+  type Permission,
+} from './notify'
 import type {
   AppState,
   Goal,
@@ -10,6 +16,7 @@ import type {
   LedgerEntry,
   PasskeySummary,
   Reward,
+  SessionSummary,
 } from '../shared/types'
 import { Avatar, Cash, Coins, Empty, LedgerList, shortDate, timeAgo } from './ui'
 import type { Send } from './views'
@@ -1391,3 +1398,186 @@ export function LedgerTile({ state }: { state: AppState }) {
 }
 
 export { weekOf }
+
+/* --------------------------------------------------------- device nudges */
+
+/**
+ * Notifications are opt-in and every answer is fine. A parent who blocks them
+ * keeps the in-page toasts and sees nothing broken: no error, no repeated
+ * prompt, just a line saying the board still works.
+ */
+export function NotificationPanel() {
+  const [permission, setPermission] = useState<Permission>(() =>
+    notificationPermission(),
+  )
+  const [note, setNote] = useState('')
+  const [asking, setAsking] = useState(false)
+
+  async function ask() {
+    setAsking(true)
+    const result = await requestNotifications()
+    setPermission(result)
+    setAsking(false)
+    if (result === 'granted') setNote('This device can nudge you now.')
+    else if (result === 'denied')
+      setNote(
+        'Blocked in this browser’s settings. Nothing else changes — the board still shows every change while it is open.',
+      )
+    else if (result === 'unsupported')
+      setNote('This browser does not offer notifications. The board still works.')
+    else setNote('No answer chosen yet. The board works either way.')
+  }
+
+  async function test() {
+    const shown = await showDeviceNote(
+      'r-coin',
+      'A job is waiting for a grown-up.',
+      'rcoin-test',
+    )
+    setNote(
+      shown
+        ? 'That is what a nudge looks like.'
+        : 'This device would not show a note. Nothing is broken — the board still works.',
+    )
+  }
+
+  return (
+    <div className="notice-panel">
+      <p className="tiny muted">
+        A nudge on this device when a job is waiting, or when a grown-up has
+        approved one. Allowing it is optional.
+      </p>
+      {permission === 'granted' ? (
+        <div className="notice-actions">
+          <span className="tag tag-sched">On for this device</span>
+          <button
+            type="button"
+            className="btn btn-small btn-ghost"
+            onClick={() => void test()}
+          >
+            Send a test
+          </button>
+        </div>
+      ) : permission === 'denied' ? (
+        <p className="muted tiny">
+          Blocked for r-coin in this browser. You will still see every change
+          while the board is open — nothing else is affected.
+        </p>
+      ) : permission === 'unsupported' ? (
+        <p className="muted tiny">
+          This browser does not offer notifications. The board still works.
+        </p>
+      ) : (
+        <button
+          type="button"
+          className="btn btn-small"
+          disabled={asking}
+          onClick={() => void ask()}
+        >
+          {asking ? 'Asking…' : 'Turn on nudges'}
+        </button>
+      )}
+      {note ? <p className="tiny muted">{note}</p> : null}
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------- sessions */
+
+/** Every device signed in to this account, with a way to end one. */
+export function SessionsPanel() {
+  const [sessions, setSessions] = useState<SessionSummary[] | null>(null)
+  const [problem, setProblem] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const load = useCallback(async () => {
+    try {
+      const response = await fetch('/api/auth/sessions')
+      const payload = (await response.json().catch(() => ({}))) as {
+        sessions?: SessionSummary[]
+        error?: string
+      }
+      if (!response.ok) {
+        setProblem(payload.error ?? 'Could not list your devices.')
+        return
+      }
+      setProblem('')
+      setSessions(payload.sessions ?? [])
+    } catch {
+      setProblem('Could not reach the app.')
+    }
+  }, [])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  async function end(id: string) {
+    setBusy(true)
+    setProblem('')
+    try {
+      const response = await fetch(`/api/auth/sessions/${id}`, {
+        method: 'DELETE',
+      })
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as {
+          error?: string
+        }
+        setProblem(payload.error ?? 'That device could not be signed out.')
+        return
+      }
+      await load()
+    } catch {
+      setProblem('Could not reach the app.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="notice-panel">
+      <p className="tiny muted">
+        Changing your password signs the others out already. This is the list in
+        case a tablet was left signed in somewhere.
+      </p>
+      {problem ? (
+        <p role="alert" className="error">
+          {problem}
+        </p>
+      ) : null}
+      {sessions === null ? (
+        <p className="muted tiny">Looking up your devices…</p>
+      ) : sessions.length === 0 ? (
+        <p className="muted tiny">No devices listed.</p>
+      ) : (
+        <ul className="session-list">
+          {sessions.map((session) => (
+            <li key={session.id} className="session-row">
+              <div>
+                <strong>
+                  {session.current ? 'This device' : 'Another device'}
+                </strong>
+                <span className="tiny muted">
+                  {' '}
+                  · signed in {shortDate(session.createdAt)}
+                </span>
+              </div>
+              {session.current ? (
+                <span className="tag tag-quiet">You</span>
+              ) : (
+                <button
+                  className="link is-danger"
+                  disabled={busy}
+                  onClick={() => void end(session.id)}
+                >
+                  Sign it out
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
+}
+

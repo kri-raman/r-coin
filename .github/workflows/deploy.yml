@@ -1,0 +1,34 @@
+name: Deploy (own Cloudflare)
+
+# Manual only: this deploys the board to your own Cloudflare account, not to the
+# Freebuff preview. Add both repository secrets first:
+#   CLOUDFLARE_API_TOKEN   — a token with "Edit Cloudflare Workers" + D1 + R2
+#   CLOUDFLARE_ACCOUNT_ID  — the account id from the Cloudflare dashboard
+on:
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.3.0'
+
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      - name: Check
+        run: bun run typecheck && bun run test
+
+      - name: Build
+        run: bun run build
+
+      - name: Push the worker
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy

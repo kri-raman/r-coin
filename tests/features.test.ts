@@ -456,6 +456,29 @@ test('a kid asks for money at the parent’s current rate', async () => {
   ).toHaveLength(1)
 })
 
+/* ------------------------------------------------------------ offline queue */
+
+test('a claim replayed from an offline queue is recorded once', async () => {
+  const user = 'replay'
+  const kid = await newKid(user, 'Ivy')
+  const chore = await newChore(user, kid.id, { coins: 6, recurrence: 'anytime' })
+  const claim = { kidId: kid.id, clientId: 'offline-claim-1' }
+
+  const first = await call(`/api/app/chores/${chore.id}/complete`, user, 'POST', claim)
+  expect(first.status).toBe(200)
+  // The same queued claim arrives again: a retry, or the worker's replay.
+  const again = await call(`/api/app/chores/${chore.id}/complete`, user, 'POST', claim)
+  expect(again.status).toBe(200)
+  expect((await state(user)).completions).toHaveLength(1)
+
+  // A different claim for the same job is refused while one is waiting.
+  const other = await call(`/api/app/chores/${chore.id}/complete`, user, 'POST', {
+    kidId: kid.id,
+    clientId: 'offline-claim-2',
+  })
+  expect(other.status).toBe(400)
+})
+
 /* ---------------------------------------------------------- photo proof */
 
 test('a claim photo is stored once and readable only by that household', async () => {
@@ -517,4 +540,159 @@ test('a parent can invite a second grown-up to the same board', async () => {
   expect(body.user.sub).toBe(user)
   expect(body.user.role).toBe('parent')
   expect(body.user.mustReset).toBe(true)
+})
+
+/* ------------------------------------------------------- coin corrections */
+
+test('a parent can add or take coins, with a reason on the ledger', async () => {
+  const user = 'adjust'
+  const kid = await newKid(user, 'Ada')
+
+  const plus = await call('/api/app/adjust', user, 'POST', {
+    kidId: kid.id,
+    amount: 7,
+    reason: 'Bonus for the car wash',
+  })
+  expect(plus.status).toBe(200)
+  const minus = await call('/api/app/adjust', user, 'POST', {
+    kidId: kid.id,
+    amount: -2,
+    reason: 'Put back a mistake',
+  })
+  expect(minus.status).toBe(200)
+
+  const after = await state(user)
+  expect(after.kids[0]!.balance).toBe(5)
+  const reasons = after.ledger.map(
+    (entry) => (entry as { reason?: string }).reason ?? '',
+  )
+  expect(reasons).toContain('Bonus for the car wash')
+
+  const tooMuch = await call('/api/app/adjust', user, 'POST', {
+    kidId: kid.id,
+    amount: -50,
+    reason: 'Nope',
+  })
+  expect(tooMuch.status).toBe(400)
+  expect((await state(user)).kids[0]!.balance).toBe(5)
+
+  const nothing = await call('/api/app/adjust', user, 'POST', {
+    kidId: kid.id,
+    amount: 0,
+    reason: 'Nothing',
+  })
+  expect(nothing.status).toBe(400)
+})
+
+/* ------------------------------------------------------- backup / restore */
+
+test('a backup file restores a lost board, but needs a confirmation', async () => {
+  const user = 'backup'
+  const kid = await newKid(user, 'Ada')
+  await newChore(user, kid.id)
+  await call('/api/app/adjust', user, 'POST', {
+    kidId: kid.id,
+    amount: 4,
+    reason: 'Start',
+  })
+
+  const before = await state(user)
+  const file = await call('/api/app/backup', user)
+  expect(file.status).toBe(200)
+  expect(file.headers.get('content-disposition')).toContain('attachment')
+  const saved = (await file.json()) as { tables: Record<string, unknown[]> }
+
+  await call(`/api/app/kids/${kid.id}`, user, 'DELETE')
+  expect((await state(user)).kids).toHaveLength(0)
+
+  const refused = await call('/api/app/restore', user, 'POST', { backup: saved })
+  expect(refused.status).toBe(400)
+
+  const restored = await call('/api/app/restore', user, 'POST', {
+    backup: saved,
+    confirm: true,
+  })
+  expect(restored.status).toBe(200)
+  const after = await state(user)
+  expect(after.kids[0]!.name).toBe('Ada')
+  expect(after.kids[0]!.balance).toBe(4)
+  // The seeded starter chores come back too, not only the one made here.
+  expect(after.chores.length).toBe(before.chores.length)
+})
+
+/* ------------------------------------------------------------ fridge link */
+
+test('a fridge link reads the board and dies when switched off', async () => {
+  const user = 'share'
+  const kid = await newKid(user, 'Ada')
+  await newChore(user, kid.id)
+
+  const made = await call('/api/app/share', user, 'POST')
+  expect(made.status).toBe(200)
+  const { url } = (await made.json()) as { url: string }
+  expect(url.startsWith('/view/')).toBe(true)
+  const token = url.slice('/view/'.length)
+
+  // No session, no cookie: the link itself is the whole permission.
+  const view = await call(`/api/view/${token}`)
+  expect(view.status).toBe(200)
+  const { board } = (await view.json()) as {
+    board: {
+      kids: { name: string; balance: number }[]
+      chores: { title: string }[]
+      waiting: number
+    }
+  }
+  expect(board.kids[0]!.name).toBe('Ada')
+  expect(board.chores.length).toBe((await state(user)).chores.length)
+  expect(board.chores.some((chore) => chore.title === 'Make your bed')).toBe(
+    true,
+  )
+  expect(board.waiting).toBe(0)
+  // Nothing that identifies the family beyond a first name.
+  expect(JSON.stringify(board)).not.toContain(kid.id)
+
+  expect((await call('/api/view/not-a-real-token-at-all-xx')).status).toBe(404)
+
+  expect((await call('/api/app/share', user, 'DELETE')).status).toBe(200)
+  expect((await call(`/api/view/${token}`)).status).toBe(404)
+})
+
+/* -------------------------------------------------------- shared job cap */
+
+test('an “anyone” job is capped per kid each day', async () => {
+  const user = 'shared-cap'
+  const kid = await newKid(user, 'Ada')
+  for (const title of ['Sweep the porch', 'Dust the shelves'])
+    await call('/api/app/chores', user, 'POST', {
+      title,
+      coins: 3,
+      kidId: null,
+      recurrence: 'anytime',
+    })
+  await call('/api/app/settings', user, 'PATCH', { sharedDaily: 1 })
+
+  const chores = (await state(user)).chores
+  const first = await call(`/api/app/chores/${chores[0]!.id}/complete`, user, 'POST', {
+    kidId: kid.id,
+  })
+  expect(first.status).toBe(200)
+  const second = await call(
+    `/api/app/chores/${chores[1]!.id}/complete`,
+    user,
+    'POST',
+    { kidId: kid.id },
+  )
+  expect(second.status).toBe(400)
+  expect((await state(user)).completions).toHaveLength(1)
+
+  // Lifting the cap lets the second job through.
+  await call('/api/app/settings', user, 'PATCH', { sharedDaily: 0 })
+  const again = await call(
+    `/api/app/chores/${chores[1]!.id}/complete`,
+    user,
+    'POST',
+    { kidId: kid.id },
+  )
+  expect(again.status).toBe(200)
 })

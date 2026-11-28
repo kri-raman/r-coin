@@ -21,6 +21,13 @@
       content="r-coin: track kids' chores with your own coin values, approve them, and let the r-coins buy rewards you choose."
     />
     <meta name="theme-color" content="#EEEDC9" />
+    <!-- Home-screen install: the manifest, the iOS icon and the standalone flag. -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="r-coin" />
     <title>r-coin · chores &amp; rewards</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -30,7 +37,8 @@
     />
   </head>
   <body>
-    <div id="root"></div>
+    <a class="skip-link" href="#root">Skip to the board</a>
+    <div id="root" tabindex="-1"></div>
     <script type="module" src="/src/client/main.tsx"></script>
   </body>
 </html>
