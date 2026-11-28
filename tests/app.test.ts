@@ -1035,3 +1035,43 @@ test('a Worker deployment signs in without APP_ORIGIN and still refuses foreign 
   expect(own.status).toBe(200)
   expect(own.headers.get('Set-Cookie') ?? '').toContain('Secure')
 })
+
+test('the ledger refuses a second payout for the same completion', async () => {
+  await call('/api/app/kids', 'zoe', 'POST', { name: 'Zed', color: 'plum' })
+  const kid = (await state('zoe')).kids[0]!
+  const created = await call('/api/app/chores', 'zoe', 'POST', {
+    title: 'Feed the cat',
+    note: '',
+    coins: 4,
+    kidId: kid.id,
+  })
+  const chore = ((await created.json()) as { state: AppState }).state.chores[0]!
+  const done = await call(`/api/app/chores/${chore.id}/complete`, 'zoe', 'POST', {
+    kidId: kid.id,
+  })
+  const pending = ((await done.json()) as { state: AppState }).state
+    .completions[0]!
+  await call(`/api/app/completions/${pending.id}/decide`, 'zoe', 'POST', {
+    approve: true,
+  })
+
+  let board = await state('zoe')
+  expect(board.kids[0]!.balance).toBe(4)
+  expect(board.ledger).toHaveLength(1)
+  // The payout is keyed by the completion, which is what keeps it single.
+  expect(board.ledger[0]!.id).toBe(`earn-${pending.id}`)
+
+  // Run the same payout again, bypassing the route: nothing new is written.
+  const replay = await env
+    .DB!.prepare(
+      `INSERT OR IGNORE INTO ledger (id, owner_sub, kid_id, amount, kind, reason, created_at)
+      SELECT 'earn-' || id, owner_sub, kid_id, coins, 'earn', title, ?
+      FROM completions WHERE id = ? AND owner_sub = ? AND status = 'approved'`,
+    )
+    .bind(Date.now(), pending.id, 'zoe')
+    .run()
+  expect(replay.meta.changes).toBe(0)
+  board = await state('zoe')
+  expect(board.ledger).toHaveLength(1)
+  expect(board.kids[0]!.balance).toBe(4)
+})

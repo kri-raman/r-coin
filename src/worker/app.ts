@@ -1116,27 +1116,26 @@ export function createApp(authenticate: Authenticate = currentUser) {
       )
     const now = Date.now()
     const statements = [
+      // Only the request that actually flips the row may pay for it.
       db
         .prepare(
-          `UPDATE completions SET status = ?, decided_at = ? WHERE id = ? AND owner_sub = ?`,
+          `UPDATE completions SET status = ?, decided_at = ?
+          WHERE id = ? AND owner_sub = ? AND status = 'pending'`,
         )
         .bind(body.approve ? 'approved' : 'rejected', now, row.id, owner),
     ]
     if (body.approve)
       statements.push(
+        // The ledger id comes from the completion, so two grown-ups tapping
+        // approve at once still pay once: the second insert is ignored.
         db
           .prepare(
-            `INSERT INTO ledger (id, owner_sub, kid_id, amount, kind, reason, created_at)
-            VALUES (?, ?, ?, ?, 'earn', ?, ?)`,
+            `INSERT OR IGNORE INTO ledger (id, owner_sub, kid_id, amount, kind, reason, created_at)
+            SELECT 'earn-' || id, owner_sub, kid_id, coins, 'earn', title, ?
+            FROM completions
+            WHERE id = ? AND owner_sub = ? AND status = 'approved'`,
           )
-          .bind(
-            crypto.randomUUID(),
-            owner,
-            row.kid_id,
-            row.coins,
-            row.title,
-            now,
-          ),
+          .bind(now, row.id, owner),
       )
     await db.batch(statements)
     return fresh(c)
@@ -1300,9 +1299,11 @@ export function createApp(authenticate: Authenticate = currentUser) {
     }
     const now = Date.now()
     const statements = [
+      // Only the request that actually flips the row may spend for it.
       db
         .prepare(
-          `UPDATE redemptions SET status = ?, decided_at = ? WHERE id = ? AND owner_sub = ?`,
+          `UPDATE redemptions SET status = ?, decided_at = ?
+          WHERE id = ? AND owner_sub = ? AND status = 'pending'`,
         )
         .bind(body.approve ? 'approved' : 'rejected', now, row.id, owner),
     ]
@@ -1310,17 +1311,12 @@ export function createApp(authenticate: Authenticate = currentUser) {
       statements.push(
         db
           .prepare(
-            `INSERT INTO ledger (id, owner_sub, kid_id, amount, kind, reason, created_at)
-            VALUES (?, ?, ?, ?, 'spend', ?, ?)`,
+            `INSERT OR IGNORE INTO ledger (id, owner_sub, kid_id, amount, kind, reason, created_at)
+            SELECT 'spend-' || id, owner_sub, kid_id, -cost, 'spend', title, ?
+            FROM redemptions
+            WHERE id = ? AND owner_sub = ? AND status = 'approved'`,
           )
-          .bind(
-            crypto.randomUUID(),
-            owner,
-            row.kid_id,
-            -row.cost,
-            row.title,
-            now,
-          ),
+          .bind(now, row.id, owner),
       )
     await db.batch(statements)
     return fresh(c)
