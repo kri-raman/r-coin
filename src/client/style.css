@@ -1102,6 +1102,132 @@ a {
   margin-bottom: 0.5rem;
 }
 
+/* ------------------------------------------------------------- accounts */
+
+.signin {
+  display: flex;
+  justify-content: center;
+  padding: 2rem 0 4rem;
+}
+
+.signin-card {
+  display: grid;
+  gap: 0.85rem;
+  width: min(26rem, 100%);
+  padding: 1.8rem;
+  border: 1px solid var(--line, #e6dfcf);
+  border-radius: 1.1rem;
+  background: var(--paper, #fffdf7);
+  box-shadow: 0 18px 40px rgba(60, 45, 20, 0.08);
+}
+
+.signin-card h1 {
+  margin: 0;
+  font-size: 1.6rem;
+}
+
+.signin-card .btn {
+  justify-self: start;
+}
+
+.signin-alt {
+  text-align: center;
+  margin-top: 0.8rem;
+}
+
+.access {
+  display: grid;
+  gap: 0.8rem;
+}
+
+.foot-h {
+  margin: 0.6rem 0 0;
+  font-size: 1rem;
+}
+
+.access-list {
+  display: grid;
+  gap: 0.7rem;
+}
+
+.access-row {
+  display: grid;
+  gap: 0.6rem;
+  grid-template-columns: minmax(8rem, 1fr) minmax(7rem, 1fr) minmax(9rem, 1.2fr) auto;
+  align-items: end;
+  padding: 0.8rem;
+  border: 1px solid var(--line, #e6dfcf);
+  border-radius: 0.9rem;
+  background: rgba(255, 255, 255, 0.5);
+}
+
+.access-kid {
+  display: grid;
+  gap: 0.15rem;
+}
+
+.access-actions {
+  display: flex;
+  gap: 0.6rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.admin-list {
+  display: grid;
+  gap: 0.8rem;
+}
+
+.admin-card {
+  display: grid;
+  gap: 0.6rem;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--line, #e6dfcf);
+  border-radius: 0.9rem;
+  background: rgba(255, 255, 255, 0.5);
+}
+
+.admin-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.6rem;
+}
+
+.admin-parent {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.8rem;
+  flex-wrap: wrap;
+}
+
+.invite-form {
+  display: grid;
+  gap: 0.6rem;
+  margin: 0.8rem 0 1rem;
+}
+
+.invite-ticket {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.9rem 1rem;
+  border: 1px dashed var(--coin, #c99a2e);
+  border-radius: 0.9rem;
+  background: rgba(255, 245, 214, 0.7);
+}
+
+.invite-ticket code {
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+@media (max-width: 720px) {
+  .access-row {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 820px) {
   .hero {
     grid-template-columns: 1fr;

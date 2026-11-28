@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import type { AppState, Session } from '../shared/types'
-import { KidMode, KidsView, ParentView } from './views'
+import type { AppState, Session, SessionUser } from '../shared/types'
+import {
+  AdminView,
+  KidMode,
+  KidsView,
+  ParentView,
+  PinPrompt,
+  SetPassword,
+  SignIn,
+} from './views'
 import type { Send } from './views'
 import './style.css'
 
@@ -23,6 +31,13 @@ const normalize = (state: AppState): AppState => ({
   timers: state.timers ?? [],
 })
 
+const post = (url: string, body: unknown = {}) =>
+  fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+
 type Tab = 'parent' | 'kids'
 const TABS: { key: Tab; label: string }[] = [
   { key: 'parent', label: 'Parent' },
@@ -34,7 +49,8 @@ function App() {
   const [loaded, setLoaded] = useState(false)
   const [state, setState] = useState<AppState | null>(null)
   const [tab, setTab] = useState<Tab>('parent')
-  const [kidId, setKidId] = useState<string | null>(null)
+  const [hashKid, setHashKid] = useState<string | null>(null)
+  const [askingPin, setAskingPin] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
@@ -42,35 +58,39 @@ function App() {
   useEffect(() => {
     const sync = () => {
       const match = /^#kid\/([A-Za-z0-9-]+)$/.exec(window.location.hash)
-      setKidId(match ? match[1]! : null)
+      setHashKid(match ? match[1]! : null)
     }
     sync()
     window.addEventListener('hashchange', sync)
     return () => window.removeEventListener('hashchange', sync)
   }, [])
 
-  useEffect(() => {
-    let live = true
-    void (async () => {
-      try {
-        const current = await request<Session>('/api/session')
-        if (!live) return
-        setSession(current)
-        if (current.user && current.database) {
-          const result = await request<{ state: AppState }>('/api/app/state')
-          if (live) setState(normalize(result.state))
-        }
-      } catch (e) {
-        if (live)
-          setError(e instanceof Error ? e.message : 'Could not load the app.')
-      } finally {
-        if (live) setLoaded(true)
+  const load = useCallback(async () => {
+    try {
+      const current = await request<Session>('/api/session')
+      setSession(current)
+      const user = current.user
+      if (
+        user &&
+        current.database &&
+        user.role !== 'admin' &&
+        !user.mustReset
+      ) {
+        const result = await request<{ state: AppState }>('/api/app/state')
+        setState(normalize(result.state))
+      } else {
+        setState(null)
       }
-    })()
-    return () => {
-      live = false
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not load the app.')
+    } finally {
+      setLoaded(true)
     }
   }, [])
+
+  useEffect(() => {
+    void load()
+  }, [load])
 
   const send: Send = useCallback(async (path, method = 'POST', body) => {
     setBusy(true)
@@ -93,29 +113,165 @@ function App() {
     }
   }, [])
 
-  const enabled = Boolean(state && session?.user && session.database)
-  const inKidMode = kidId
-    ? state?.kids.find((kid) => kid.id === kidId)
+  const user = session?.user ?? null
+
+  const adopt = (next: SessionUser) => {
+    setSession((current) => (current ? { ...current, user: next } : current))
+    void load()
+  }
+
+  async function signOut() {
+    await post('/api/auth/logout').catch(() => undefined)
+    if (session?.mode === 'freebuff') {
+      const form = document.createElement('form')
+      form.method = 'post'
+      form.action = '/auth/freebuff/signout'
+      document.body.append(form)
+      form.submit()
+      return
+    }
+    setState(null)
+    await load()
+  }
+
+  async function backToKid() {
+    const response = await post('/api/auth/lock').catch(() => null)
+    if (!response?.ok) return
+    const payload = (await response.json()) as { user?: SessionUser }
+    if (payload.user) adopt(payload.user)
+  }
+
+  if (!loaded)
+    return (
+      <div className="app">
+        <main className="wrap">
+          <p className="muted">Loading the board…</p>
+        </main>
+      </div>
+    )
+
+  if (!user) {
+    if (!session?.database)
+      return (
+        <div className="app">
+          <main className="wrap">
+            <p className="notice">
+              The r-coin database is still being set up. Please try again later.
+            </p>
+          </main>
+        </div>
+      )
+    return (
+      <div className="app">
+        <main className="wrap">
+          {error && (
+            <p role="alert" className="error">
+              {error}
+            </p>
+          )}
+          <SignIn
+            adminConfigured={Boolean(session.adminConfigured)}
+            onSignIn={adopt}
+          />
+          {session.mode === 'freebuff' ? (
+            <p className="tiny muted signin-alt">
+              <a href="/auth/freebuff/signin?returnTo=%2F">
+                Sign in with Freebuff instead
+              </a>
+            </p>
+          ) : null}
+        </main>
+      </div>
+    )
+  }
+
+  if (user.mustReset)
+    return (
+      <div className="app">
+        <main className="wrap">
+          <SetPassword user={user} forced onDone={adopt} />
+        </main>
+      </div>
+    )
+
+  if (user.role === 'admin')
+    return (
+      <div className="app">
+        <header className="topbar">
+          <div className="wrap topbar-inner">
+            <span className="wordmark">
+              <span className="wordmark-mark" aria-hidden="true">
+                r
+              </span>
+              coin
+            </span>
+            <div className="account">
+              <span className="account-name">App admin</span>
+              <button className="link" onClick={() => void signOut()}>
+                Sign out
+              </button>
+            </div>
+          </div>
+        </header>
+        <main className="wrap">
+          {error && (
+            <p role="alert" className="error">
+              {error}
+            </p>
+          )}
+          <AdminView user={user} onSignOut={() => void signOut()} />
+        </main>
+      </div>
+    )
+
+  const boardKid = user.role === 'kid' ? user.kidId : hashKid
+  const kid = boardKid
+    ? state?.kids.find((each) => each.id === boardKid)
     : undefined
 
-  if (inKidMode && state)
+  if (user.role === 'kid' && askingPin)
+    return (
+      <PinPrompt
+        onUnlock={(next) => {
+          setAskingPin(false)
+          adopt(next)
+        }}
+        onCancel={() => setAskingPin(false)}
+      />
+    )
+
+  if (kid && state)
     return (
       <KidMode
         state={state}
-        kid={inKidMode}
+        kid={kid}
         send={send}
         busy={busy}
+        exitLabel={user.role === 'kid' ? 'Grown-ups' : 'Done'}
         onExit={() => {
-          window.location.hash = ''
+          if (user.role === 'kid') setAskingPin(true)
+          else window.location.hash = ''
         }}
       />
+    )
+
+  if (user.role === 'kid' && !state)
+    return (
+      <div className="app">
+        <main className="wrap">
+          <p className="muted">Loading your board…</p>
+          <button className="link" onClick={() => void signOut()}>
+            Sign out
+          </button>
+        </main>
+      </div>
     )
 
   return (
     <div className="app">
       <header className="topbar">
         <div className="wrap topbar-inner">
-          <a className="wordmark" href="#" onClick={() => setTab('parent')}>
+          <a className="wordmark" href="#">
             <span className="wordmark-mark" aria-hidden="true">
               r
             </span>
@@ -134,25 +290,15 @@ function App() {
             ))}
           </nav>
           <div className="account">
-            {session?.mode === 'local' ? (
-              <span className="badge">Local preview</span>
-            ) : session?.user ? (
-              <>
-                <span className="account-name">
-                  {session.user.name || session.user.email || 'Signed in'}
-                </span>
-                <form method="post" action="/auth/freebuff/signout">
-                  <button className="link">Sign out</button>
-                </form>
-              </>
-            ) : session?.mode === 'freebuff' ? (
-              <a
-                className="btn btn-small"
-                href="/auth/freebuff/signin?returnTo=%2F"
-              >
-                Sign in with Freebuff
-              </a>
+            <span className="account-name">{user.name}</span>
+            {user.kidId ? (
+              <button className="link" onClick={() => void backToKid()}>
+                Back to kid
+              </button>
             ) : null}
+            <button className="link" onClick={() => void signOut()}>
+              Sign out
+            </button>
           </div>
         </div>
       </header>
@@ -165,19 +311,11 @@ function App() {
         )}
         {session?.mode === 'local' && (
           <p className="notice">
-            This is a local preview. A published board uses your Freebuff
-            account.
+            This is a local preview. A published board uses your own login.
           </p>
         )}
-        {session && !enabled && (
-          <p className="notice">
-            {session.mode === 'setup' || !session.database
-              ? 'The r-coin database is still being set up. Please try again later.'
-              : 'Sign in with Freebuff to open your family board.'}
-          </p>
-        )}
-        {!loaded && <p className="muted">Loading the board…</p>}
-        {enabled && state && (
+        {!state && <p className="muted">Loading the board…</p>}
+        {state && (
           <>
             {tab === 'parent' && (
               <ParentView state={state} send={send} busy={busy} />

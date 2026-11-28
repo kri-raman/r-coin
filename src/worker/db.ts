@@ -114,6 +114,46 @@ const schema = [
     owner_sub TEXT PRIMARY KEY,
     seeded_at INTEGER NOT NULL
   )`,
+  // A household is the data owner every board table above is keyed by.
+  `CREATE TABLE IF NOT EXISTS households (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    pin_hash TEXT,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS accounts (
+    id TEXT PRIMARY KEY,
+    household_id TEXT,
+    role TEXT NOT NULL,
+    login TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    password_hash TEXT,
+    kid_id TEXT,
+    must_reset INTEGER NOT NULL DEFAULT 0,
+    disabled INTEGER NOT NULL DEFAULT 0,
+    last_login_at INTEGER,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS accounts_household ON accounts(household_id, role)`,
+  `CREATE INDEX IF NOT EXISTS accounts_kid ON accounts(kid_id)`,
+  // Only the SHA-256 of a session token is stored, never the token itself.
+  `CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    account_id TEXT,
+    household_id TEXT,
+    role TEXT NOT NULL,
+    kid_id TEXT,
+    unlocked INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires_at)`,
+  `CREATE TABLE IF NOT EXISTS login_attempts (
+    key TEXT PRIMARY KEY,
+    failed INTEGER NOT NULL DEFAULT 0,
+    locked_until INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+  )`,
 ]
 
 const ready = new WeakMap<D1Database, Promise<void>>()

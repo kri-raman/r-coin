@@ -1,5 +1,15 @@
-import { useState, type FormEvent } from 'react'
-import type { AppState, Chore, Kid, Rate, Recurrence, Reward } from '../shared/types'
+import { useEffect, useState, type FormEvent } from 'react'
+import type {
+  AppState,
+  Chore,
+  HouseholdSummary,
+  Kid,
+  KidLogin,
+  Rate,
+  Recurrence,
+  Reward,
+  SessionUser,
+} from '../shared/types'
 import {
   Avatar,
   Cash,
@@ -217,7 +227,7 @@ function WaitingPanel({ state, send, busy }: ViewProps) {
 
 /* ------------------------------------------------------------------- setup */
 
-type SetupTab = 'chores' | 'rewards' | 'exchange'
+type SetupTab = 'chores' | 'rewards' | 'exchange' | 'access'
 
 function SetupPanel({ state, send, busy }: ViewProps) {
   const [tab, setTab] = useState<SetupTab>('chores')
@@ -226,6 +236,7 @@ function SetupPanel({ state, send, busy }: ViewProps) {
     { key: 'chores', label: 'Chores', hint: 'What the board offers' },
     { key: 'rewards', label: 'Rewards', hint: 'What r-coins buy' },
     { key: 'exchange', label: 'Exchange', hint: 'What an r-coin is worth' },
+    { key: 'access', label: 'Access', hint: 'Logins and PIN' },
   ]
 
   return (
@@ -257,6 +268,7 @@ function SetupPanel({ state, send, busy }: ViewProps) {
       {tab === 'exchange' && (
         <RatePanel rates={state.rates} send={send} busy={busy} />
       )}
+      {tab === 'access' && <AccessTab state={state} />}
     </section>
   )
 }
@@ -984,6 +996,783 @@ function KidForm({
   )
 }
 
+/* ---------------------------------------------------------- setup/access */
+
+type AccessInfo = { logins: KidLogin[]; hasPin: boolean }
+
+function AccessTab({ state }: { state: AppState }) {
+  const [info, setInfo] = useState<AccessInfo | null>(null)
+  const [problem, setProblem] = useState('')
+  const [note, setNote] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    let live = true
+    void (async () => {
+      try {
+        const response = await fetch('/api/app/access')
+        const payload = (await response.json()) as AccessInfo
+        if (live && response.ok) setInfo(payload)
+      } catch {
+        if (live) setProblem('Could not load the access settings.')
+      }
+    })()
+    return () => {
+      live = false
+    }
+  }, [])
+
+  const loginOf = (kidId: string) =>
+    info?.logins.find((each) => each.kidId === kidId)?.login ?? ''
+
+  async function call(
+    path: string,
+    method: string,
+    body: unknown,
+    done: string,
+  ): Promise<void> {
+    setBusy(true)
+    setProblem('')
+    setNote('')
+    try {
+      const response = await fetch(path, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      })
+      const payload = (await response.json().catch(() => ({}))) as {
+        logins?: KidLogin[]
+        hasPin?: boolean
+        error?: string
+      }
+      if (!response.ok) {
+        setProblem(payload.error ?? 'That did not work. Please try again.')
+        return
+      }
+      setInfo((before) => ({
+        logins: payload.logins ?? before?.logins ?? [],
+        hasPin: payload.hasPin ?? before?.hasPin ?? false,
+      }))
+      setNote(done)
+    } catch {
+      setProblem('Could not reach the app. Please try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="access">
+      <p className="muted">
+        Give each kid a login and a short password (letters or numbers) so they
+        can sign in on their own device. Keep the grown-up PIN private: it is
+        what turns a kid's screen back into parent view.
+      </p>
+      {problem ? (
+        <p role="alert" className="error">
+          {problem}
+        </p>
+      ) : null}
+      {note ? <p className="notice">{note}</p> : null}
+
+      <h3 className="foot-h">Kid logins</h3>
+      {!state.kids.length ? (
+        <p className="muted">Add a kid first, then give them a login.</p>
+      ) : (
+        <div className="access-list">
+          {state.kids.map((kid) => (
+            <KidLoginRow
+              key={kid.id}
+              kid={kid}
+              login={loginOf(kid.id)}
+              busy={busy}
+              onSave={(login, password) =>
+                call(
+                  `/api/app/kids/${kid.id}/login`,
+                  'POST',
+                  { login, password },
+                  `${kid.name} can sign in as ${login}.`,
+                )
+              }
+              onRemove={() =>
+                call(
+                  `/api/app/kids/${kid.id}/login`,
+                  'DELETE',
+                  undefined,
+                  `${kid.name}'s login was removed.`,
+                )
+              }
+            />
+          ))}
+        </div>
+      )}
+
+      <h3 className="foot-h">Parent PIN</h3>
+      <p className="muted tiny">
+        {info?.hasPin
+          ? 'A PIN is set. Changing it needs the current one.'
+          : 'No PIN yet. Set one so a kid cannot wander into parent view.'}
+      </p>
+      <PinForm
+        hasPin={Boolean(info?.hasPin)}
+        busy={busy}
+        onSave={(pin, current) =>
+          call('/api/app/pin', 'POST', { pin, current }, 'The parent PIN is saved.')
+        }
+      />
+    </div>
+  )
+}
+
+function KidLoginRow({
+  kid,
+  login,
+  busy,
+  onSave,
+  onRemove,
+}: {
+  kid: Kid
+  login: string
+  busy: boolean
+  onSave: (login: string, password: string) => Promise<void>
+  onRemove: () => Promise<void>
+}) {
+  const [handle, setHandle] = useState(
+    login || kid.name.toLowerCase().replace(/[^a-z0-9]/g, ''),
+  )
+  const [password, setPassword] = useState('')
+
+  return (
+    <form
+      className="access-row"
+      onSubmit={async (event) => {
+        event.preventDefault()
+        await onSave(handle, password)
+        setPassword('')
+      }}
+    >
+      <div className="access-kid">
+        <Avatar kid={kid} />
+        <strong>{kid.name}</strong>
+        <span className="tiny muted">
+          {login ? `signs in as ${login}` : 'no login yet'}
+        </span>
+      </div>
+      <label className="field">
+        <span>Login</span>
+        <input
+          value={handle}
+          onChange={(event) => setHandle(event.target.value)}
+          maxLength={40}
+          autoComplete="off"
+        />
+      </label>
+      <label className="field">
+        <span>{login ? 'New password' : 'Password'}</span>
+        <input
+          value={password}
+          onChange={(event) => setPassword(event.target.value)}
+          placeholder="1234 or piano7"
+          maxLength={32}
+          autoComplete="new-password"
+          required
+        />
+      </label>
+      <div className="access-actions">
+        <button className="btn btn-small" disabled={busy || !handle || !password}>
+          {login ? 'Change' : 'Save'}
+        </button>
+        {login ? (
+          <button type="button" className="link" onClick={() => void onRemove()}>
+            Remove login
+          </button>
+        ) : null}
+      </div>
+    </form>
+  )
+}
+
+function PinForm({
+  hasPin,
+  busy,
+  onSave,
+}: {
+  hasPin: boolean
+  busy: boolean
+  onSave: (pin: string, current: string) => Promise<void>
+}) {
+  const [pin, setPin] = useState('')
+  const [current, setCurrent] = useState('')
+
+  return (
+    <form
+      className="form-row"
+      onSubmit={async (event) => {
+        event.preventDefault()
+        await onSave(pin, current)
+        setPin('')
+        setCurrent('')
+      }}
+    >
+      {hasPin ? (
+        <label className="field field-grow">
+          <span>Current PIN</span>
+          <input
+            value={current}
+            onChange={(event) => setCurrent(event.target.value)}
+            inputMode="numeric"
+            maxLength={8}
+            type="password"
+            autoComplete="off"
+            required
+          />
+        </label>
+      ) : null}
+      <label className="field field-grow">
+        <span>{hasPin ? 'New PIN' : 'Parent PIN'}</span>
+        <input
+          value={pin}
+          onChange={(event) => setPin(event.target.value)}
+          placeholder="4 to 8 digits"
+          inputMode="numeric"
+          maxLength={8}
+          type="password"
+          autoComplete="off"
+          required
+        />
+      </label>
+      <button className="btn btn-small" disabled={busy || !pin}>
+        {hasPin ? 'Change PIN' : 'Save PIN'}
+      </button>
+    </form>
+  )
+}
+
+/* --------------------------------------------------------------- sign in */
+
+export function SignIn({
+  adminConfigured,
+  onSignIn,
+}: {
+  adminConfigured: boolean
+  onSignIn: (user: SessionUser) => void
+}) {
+  const [login, setLogin] = useState('')
+  const [password, setPassword] = useState('')
+  const [problem, setProblem] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    setProblem('')
+    setBusy(true)
+    try {
+      const response = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ login, password }),
+      })
+      const payload = (await response.json().catch(() => ({}))) as {
+        user?: SessionUser
+        error?: string
+      }
+      if (!response.ok || !payload.user) {
+        setProblem(payload.error ?? 'That login and password do not match.')
+        return
+      }
+      onSignIn(payload.user)
+    } catch {
+      setProblem('Could not reach the app. Please try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="signin">
+      <form className="signin-card" onSubmit={submit}>
+        <span className="eyebrow">r-coin</span>
+        <h1>Sign in</h1>
+        <p className="muted tiny">
+          Parents use the login the app admin gave them. Kids use the login and
+          password saved under Setup → Access.
+        </p>
+        <label className="field">
+          <span>Login</span>
+          <input
+            value={login}
+            onChange={(event) => setLogin(event.target.value)}
+            autoComplete="username"
+            autoCapitalize="none"
+            spellCheck={false}
+            autoFocus
+            required
+          />
+        </label>
+        <label className="field">
+          <span>Password</span>
+          <input
+            type="password"
+            value={password}
+            onChange={(event) => setPassword(event.target.value)}
+            autoComplete="current-password"
+            required
+          />
+        </label>
+        {problem ? (
+          <p role="alert" className="error">
+            {problem}
+          </p>
+        ) : null}
+        <button className="btn" disabled={busy || !login || !password}>
+          {busy ? 'Signing in…' : 'Sign in'}
+        </button>
+        {adminConfigured ? (
+          <p className="tiny muted">The app admin signs in here too.</p>
+        ) : null}
+      </form>
+    </div>
+  )
+}
+
+export function SetPassword({
+  user,
+  forced,
+  onDone,
+}: {
+  user: SessionUser
+  forced: boolean
+  onDone: (user: SessionUser) => void
+}) {
+  const [current, setCurrent] = useState('')
+  const [next, setNext] = useState('')
+  const [again, setAgain] = useState('')
+  const [problem, setProblem] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    setProblem('')
+    if (next !== again) {
+      setProblem('The two new passwords do not match.')
+      return
+    }
+    setBusy(true)
+    try {
+      const response = await fetch('/api/auth/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ current, next }),
+      })
+      const payload = (await response.json().catch(() => ({}))) as {
+        user?: SessionUser
+        error?: string
+      }
+      if (!response.ok || !payload.user) {
+        setProblem(payload.error ?? 'That did not work. Please try again.')
+        return
+      }
+      onDone(payload.user)
+    } catch {
+      setProblem('Could not reach the app. Please try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="signin">
+      <form className="signin-card" onSubmit={submit}>
+        <span className="eyebrow">r-coin</span>
+        <h1>{forced ? 'Choose your password' : 'Change password'}</h1>
+        {forced ? (
+          <p className="muted tiny">
+            This is a temporary password. Pick one only you know before the
+            board opens.
+          </p>
+        ) : null}
+        <label className="field">
+          <span>{forced ? 'Temporary password' : 'Current password'}</span>
+          <input
+            type="password"
+            value={current}
+            onChange={(event) => setCurrent(event.target.value)}
+            autoComplete="current-password"
+            autoFocus
+            required
+          />
+        </label>
+        <label className="field">
+          <span>New password</span>
+          <input
+            type="password"
+            value={next}
+            onChange={(event) => setNext(event.target.value)}
+            autoComplete="new-password"
+            required
+          />
+        </label>
+        <label className="field">
+          <span>New password again</span>
+          <input
+            type="password"
+            value={again}
+            onChange={(event) => setAgain(event.target.value)}
+            autoComplete="new-password"
+            required
+          />
+        </label>
+        <p className="tiny muted">
+          {user.role === 'kid'
+            ? '4 to 32 letters or numbers, with no spaces.'
+            : 'At least 10 characters. Length beats symbols.'}
+        </p>
+        {problem ? (
+          <p role="alert" className="error">
+            {problem}
+          </p>
+        ) : null}
+        <button className="btn" disabled={busy || !current || !next}>
+          {busy ? 'Saving…' : 'Save password'}
+        </button>
+      </form>
+    </div>
+  )
+}
+
+/** The gate between a kid's screen and parent view. */
+export function PinPrompt({
+  onUnlock,
+  onCancel,
+}: {
+  onUnlock: (user: SessionUser) => void
+  onCancel: () => void
+}) {
+  const [pin, setPin] = useState('')
+  const [problem, setProblem] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    setProblem('')
+    setBusy(true)
+    try {
+      const response = await fetch('/api/auth/unlock', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin }),
+      })
+      const payload = (await response.json().catch(() => ({}))) as {
+        user?: SessionUser
+        error?: string
+      }
+      if (!response.ok || !payload.user) {
+        setProblem(payload.error ?? 'That PIN is not right.')
+        setPin('')
+        return
+      }
+      onUnlock(payload.user)
+    } catch {
+      setProblem('Could not reach the app. Please try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="signin">
+      <form className="signin-card" onSubmit={submit}>
+        <span className="eyebrow">Grown-ups only</span>
+        <h1>Parent PIN</h1>
+        <p className="muted tiny">
+          Enter the PIN to open parent view on this device.
+        </p>
+        <label className="field">
+          <span>PIN</span>
+          <input
+            value={pin}
+            onChange={(event) => setPin(event.target.value.replace(/\D/g, ''))}
+            inputMode="numeric"
+            maxLength={8}
+            type="password"
+            autoComplete="off"
+            autoFocus
+            required
+          />
+        </label>
+        {problem ? (
+          <p role="alert" className="error">
+            {problem}
+          </p>
+        ) : null}
+        <div className="form-actions">
+          <button type="button" className="btn btn-ghost" onClick={onCancel}>
+            Back to the board
+          </button>
+          <button className="btn" disabled={busy || pin.length < 4}>
+            {busy ? 'Checking…' : 'Unlock'}
+          </button>
+        </div>
+      </form>
+    </div>
+  )
+}
+
+/* ----------------------------------------------------------------- admin */
+
+export function AdminView({
+  user,
+  onSignOut,
+}: {
+  user: SessionUser
+  onSignOut: () => void
+}) {
+  const [list, setList] = useState<HouseholdSummary[]>([])
+  const [invite, setInvite] = useState<{
+    login: string
+    password: string
+    household: string
+  } | null>(null)
+  const [problem, setProblem] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [form, setForm] = useState({
+    household: '',
+    name: '',
+    login: '',
+    password: '',
+  })
+
+  useEffect(() => {
+    let live = true
+    void (async () => {
+      try {
+        const response = await fetch('/api/admin/parents')
+        const payload = (await response.json().catch(() => ({}))) as {
+          households?: HouseholdSummary[]
+          error?: string
+        }
+        if (!live) return
+        if (!response.ok) setProblem(payload.error ?? 'Could not load households.')
+        else setList(payload.households ?? [])
+      } catch {
+        if (live) setProblem('Could not reach the app. Please try again.')
+      }
+    })()
+    return () => {
+      live = false
+    }
+  }, [])
+
+  async function call(path: string, method: string, body?: unknown) {
+    setBusy(true)
+    setProblem('')
+    try {
+      const response = await fetch(path, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      })
+      const payload = (await response.json().catch(() => ({}))) as {
+        households?: HouseholdSummary[]
+        invite?: { login: string; password: string; household: string }
+        error?: string
+      }
+      if (!response.ok) {
+        setProblem(payload.error ?? 'That did not work. Please try again.')
+        return false
+      }
+      if (payload.households) setList(payload.households)
+      if (payload.invite) setInvite(payload.invite)
+      return true
+    } catch {
+      setProblem('Could not reach the app. Please try again.')
+      return false
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <>
+      <section className="section">
+        <div className="section-head">
+          <h2>App admin</h2>
+          <span className="count">{user.login ?? 'admin'}</span>
+        </div>
+        <p className="muted">
+          Invite a parent, and hand them the one-time password shown after you
+          save. They choose their own password when they first sign in.
+        </p>
+        {problem ? (
+          <p role="alert" className="error">
+            {problem}
+          </p>
+        ) : null}
+
+        <form
+          className="invite-form"
+          onSubmit={async (event) => {
+            event.preventDefault()
+            const ok = await call('/api/admin/parents', 'POST', {
+              household: form.household,
+              name: form.name,
+              login: form.login,
+              ...(form.password ? { password: form.password } : {}),
+            })
+            if (ok) setForm({ household: '', name: '', login: '', password: '' })
+          }}
+        >
+          <div className="form-row">
+            <label className="field field-grow">
+              <span>Household</span>
+              <input
+                value={form.household}
+                onChange={(event) =>
+                  setForm({ ...form, household: event.target.value })
+                }
+                placeholder="The Ramans"
+                maxLength={60}
+                required
+              />
+            </label>
+            <label className="field field-grow">
+              <span>Parent name</span>
+              <input
+                value={form.name}
+                onChange={(event) => setForm({ ...form, name: event.target.value })}
+                placeholder="Priya"
+                maxLength={40}
+                required
+              />
+            </label>
+            <label className="field field-grow">
+              <span>Login</span>
+              <input
+                value={form.login}
+                onChange={(event) =>
+                  setForm({ ...form, login: event.target.value })
+                }
+                placeholder="priya"
+                autoCapitalize="none"
+                spellCheck={false}
+                maxLength={40}
+                required
+              />
+            </label>
+          </div>
+          <label className="field">
+            <span>One-time password (leave blank to generate)</span>
+            <input
+              value={form.password}
+              onChange={(event) =>
+                setForm({ ...form, password: event.target.value })
+              }
+              autoComplete="off"
+            />
+          </label>
+          <div className="form-actions">
+            <button
+              className="btn"
+              disabled={
+                busy || !form.household || !form.name || !form.login
+              }
+            >
+              {busy ? 'Saving…' : 'Invite parent'}
+            </button>
+          </div>
+        </form>
+
+        {invite ? (
+          <div className="invite-ticket" role="status">
+            <strong>Hand this over now — it is shown once.</strong>
+            <p>
+              {invite.household}: login <code>{invite.login}</code>, one-time
+              password <code>{invite.password}</code>
+            </p>
+            <p className="tiny muted">
+              They set their own password the first time they sign in.
+            </p>
+            <button className="link" onClick={() => setInvite(null)}>
+              Done
+            </button>
+          </div>
+        ) : null}
+      </section>
+
+      <section className="section">
+        <div className="section-head">
+          <h2>Households</h2>
+          <span className="count">{list.length}</span>
+        </div>
+        {!list.length ? (
+          <p className="muted">No parents have been invited yet.</p>
+        ) : (
+          <div className="admin-list">
+            {list.map((household) => (
+              <article key={household.id} className="admin-card">
+                <div className="admin-card-head">
+                  <strong>{household.name}</strong>
+                  <span className="tiny muted">
+                    {household.kids} kid{household.kids === 1 ? '' : 's'}
+                  </span>
+                </div>
+                {household.parents.map((parent) => (
+                  <div key={parent.id} className="admin-parent">
+                    <div>
+                      <strong>{parent.name}</strong>
+                      <span className="tiny muted"> {parent.login}</span>
+                      {parent.mustReset ? (
+                        <span className="tag-sched">one-time password</span>
+                      ) : null}
+                      {parent.disabled ? (
+                        <span className="tag-time">locked out</span>
+                      ) : null}
+                    </div>
+                    <div className="access-actions">
+                      <button
+                        className="btn btn-small btn-ghost"
+                        disabled={busy}
+                        onClick={() =>
+                          void call(
+                            `/api/admin/parents/${parent.id}/reset`,
+                            'POST',
+                          )
+                        }
+                      >
+                        New one-time password
+                      </button>
+                      <button
+                        className="link"
+                        disabled={busy}
+                        onClick={() =>
+                          void call(
+                            `/api/admin/parents/${parent.id}/access`,
+                            'POST',
+                            { disabled: !parent.disabled },
+                          )
+                        }
+                      >
+                        {parent.disabled ? 'Allow sign-in' : 'Lock out'}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <p className="tiny muted">
+        The admin password is set in the environment, not here.{' '}
+        <button className="link" onClick={onSignOut}>
+          Sign out
+        </button>
+      </p>
+    </>
+  )
+}
+
 /* --------------------------------------------------------------- kid view */
 
 export function KidMode({
@@ -991,12 +1780,14 @@ export function KidMode({
   kid,
   send,
   busy,
+  exitLabel = 'Done',
   onExit,
 }: {
   state: AppState
   kid: Kid
   send: Send
   busy: boolean
+  exitLabel?: string
   onExit: () => void
 }) {
   const chores = state.chores.filter(
@@ -1030,7 +1821,7 @@ export function KidMode({
           <small>r-coins to spend</small>
         </div>
         <button className="btn btn-small btn-ghost" onClick={onExit}>
-          Done
+          {exitLabel}
         </button>
       </header>
 

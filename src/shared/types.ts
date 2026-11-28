@@ -113,8 +113,46 @@ export type AppState = {
   timers: ChoreTimer[]
 }
 
+/** An app admin (from environment variables), a parent, or a kid. */
+export type Role = 'admin' | 'parent' | 'kid'
+
+export type SessionUser = {
+  /** The household the board belongs to; "admin" for the app admin. */
+  sub: string
+  name: string
+  role: Role
+  /** Set for a kid's own session. */
+  kidId: string | null
+  login: string | null
+  /** A temporary password the account holder must replace before anything else. */
+  mustReset: boolean
+  /** A kid session that unlocked parent view with the parent PIN. */
+  unlocked: boolean
+}
+
 export type Session = {
-  user: { sub: string; name?: string; email?: string } | null
-  mode: 'local' | 'freebuff' | 'setup'
+  user: SessionUser | null
+  mode: 'local' | 'freebuff' | 'accounts'
   database: boolean
+  /** Whether the app admin credentials are configured in the environment. */
+  adminConfigured: boolean
+}
+
+/** A kid's login handle, as shown to their parent. */
+export type KidLogin = { kidId: string; login: string }
+
+/** One invited parent, as the app admin sees them. */
+export type HouseholdSummary = {
+  id: string
+  name: string
+  createdAt: number
+  kids: number
+  parents: {
+    id: string
+    name: string
+    login: string
+    mustReset: boolean
+    disabled: boolean
+    lastLoginAt: number | null
+  }[]
 }

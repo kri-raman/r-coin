@@ -35,6 +35,37 @@ Runs on Cloudflare Workers with a D1 database.
   balance, their jobs with a big "I did it!" button, the reward shelf, and their
   own coin history.
 
+## Accounts
+
+Three kinds of account, one sign-in form:
+
+- **App admin** — not a database row. It is whoever matches `ADMIN_LOGIN`
+  (default `admin`) and `ADMIN_PASSWORD_HASH` in the Worker environment. Set
+  `ADMIN_PASSWORD_HASH` to a bcrypt hash, never the password itself:
+
+  ```sh
+  node -e "import('bcryptjs').then(async m => console.log(await m.default.hash(process.argv[1], 10)))" 'your admin password'
+  ```
+
+  On Cloudflare put both in the Worker's variables (or secrets). Locally they go
+  in `.dev.vars`, which is ignored by git.
+- **Parents** — invited by the admin: household name, parent name and a login.
+  The admin is shown a one-time password once; the parent's first sign-in lands
+  on "Choose your password" and nothing else opens until they replace it.
+- **Kids** — a parent sets a login and a short password (4–32 letters or
+  numbers) per kid in **Setup → Access**. That is what a kid types on their own
+  device.
+
+**Switching to parent view needs the parent PIN.** A kid's session can only read
+its own board and claim its own chores; the "Grown-ups" button asks for the PIN
+set in Setup → Access, and "Back to kid" returns to the kid's board.
+
+Passwords are bcrypt hashes (cost 10). Sessions are random 32-byte tokens; only
+their SHA-256 is stored, in an HttpOnly, SameSite=Lax cookie that is marked
+Secure over HTTPS. Five wrong tries lock a login or PIN for 15 minutes, changing
+a password signs every other device out, and a kid's card and PIN are always
+re-checked in the Worker, never in the page.
+
 ## Start and check
 
 ```sh
@@ -58,12 +89,15 @@ fallback never applies on a hosted origin or to incomplete sign-in config.
 - `src/client/style.css` — colours, type and spacing.
 - `src/worker/app.ts` — the private API, validation and authorization
   (`/api/app/rates`, `/api/app/rates/:id/activate`, schedule checks).
-- `src/worker/auth.ts` — Sign in with Freebuff and the local preview identity.
+- `src/worker/auth.ts` — Sign in with Freebuff, accounts, and the local
+  preview identity.
+- `src/worker/accounts.ts` — bcrypt hashing, password and PIN rules, sessions,
+  login throttling and the cookie helpers.
 - `src/worker/db.ts` — the D1 schema, row mapping, schedule maths and the
   one-shot state read (chores, runs, timers, rates).
 - `src/shared/types.ts` — API types shared by browser and server.
 
-Every row is scoped by the authenticated parent's `sub`. Mutations reject
+Every row is scoped by the household of the signed-in account. Mutations reject
 foreign origins, bind all SQL parameters, and answer with the whole family state
 so the UI can never drift from the database. Balances are `SUM(ledger.amount)`,
 so approving a chore and paying for a reward move through the same table.

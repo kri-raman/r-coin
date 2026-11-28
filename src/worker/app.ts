@@ -1,8 +1,46 @@
 import { isSameOriginRequest } from '@freebuff/auth'
-import type { FreebuffUser } from '@freebuff/auth'
 import { Hono, type Context } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
-import { appOrigin, currentUser, isLocalPreview, type Env } from './auth'
+import {
+  ADMIN_SESSION_MS,
+  accountByKid,
+  accountByLogin,
+  clearFailures,
+  clearSessionCookie,
+  createSession,
+  deleteOtherSessions,
+  deleteSession,
+  deleteSessionsForAccount,
+  ensureHousehold,
+  hashSecret,
+  hashToken,
+  householdPin,
+  kidLogins,
+  kidPasswordProblem,
+  lockedUntil,
+  normalizeLogin,
+  noteFailure,
+  passwordProblem,
+  pinProblem,
+  resolve,
+  sessionCookie,
+  sessionTokenFrom,
+  setSessionUnlocked,
+  temporaryPassword,
+  verifySecret,
+  type AccountRow,
+  type Resolved,
+} from './accounts'
+import {
+  adminConfigured,
+  adminLoginName,
+  appOrigin,
+  currentUser,
+  isLocalPreview,
+  secureCookies,
+  type Authenticate,
+  type Env,
+} from './auth'
 import {
   balanceOf,
   bootstrap,
@@ -11,13 +49,12 @@ import {
   nextDueAt,
   RECURRENCES,
 } from './db'
-import type { Recurrence } from '../shared/types'
+import type { HouseholdSummary, Recurrence } from '../shared/types'
 
 type AppContext = {
   Bindings: Env
-  Variables: { user: FreebuffUser; db: D1Database }
+  Variables: { user: Resolved; db: D1Database }
 }
-type Authenticate = (request: Request, env: Env) => Promise<FreebuffUser | null>
 
 const KID_COLORS = [
   'coral',
@@ -106,9 +143,31 @@ function onlyKeys(body: Body, keys: string[]): boolean {
   return Object.keys(body).every((key) => keys.includes(key))
 }
 
-/** Tests inject identities; production always uses the Freebuff SDK. */
+/** Tests inject identities; production resolves a session or a sign-in. */
 export function createApp(authenticate: Authenticate = currentUser) {
   const app = new Hono<AppContext>()
+
+  const who = async (c: Context<AppContext>): Promise<Resolved | null> => {
+    const identity = await authenticate(c.req.raw, c.env)
+    return identity ? resolve(identity) : null
+  }
+  const sameOrigin = (c: Context<AppContext>): boolean => {
+    const origin = appOrigin(c.req.raw, c.env)
+    return Boolean(origin) && isSameOriginRequest(c.req.raw, origin as string)
+  }
+  const secure = (c: Context<AppContext>) => secureCookies(c.req.raw, c.env)
+  const tooMany = (c: Context<AppContext>, until: number) =>
+    c.json(
+      {
+        error: `Too many tries. Try again in ${Math.max(
+          1,
+          Math.ceil((until - Date.now()) / 60_000),
+        )} minutes.`,
+      },
+      429,
+    )
+  const notAllowed = { error: 'A grown-up has to do that.' }
+
   app.get('/api/health', (c) => c.json({ ok: true }))
   app.use('/api/*', async (c, next) => {
     c.header('Cache-Control', 'private, no-store')
@@ -123,35 +182,519 @@ export function createApp(authenticate: Authenticate = currentUser) {
   )
   app.get('/api/session', async (c) =>
     c.json({
-      user: await authenticate(c.req.raw, c.env),
+      user: await who(c),
       mode: isLocalPreview(c.req.raw, c.env)
         ? 'local'
         : c.env.FREEBUFF_CLIENT_ID && c.env.APP_ORIGIN
           ? 'freebuff'
-          : 'setup',
+          : 'accounts',
       database: Boolean(c.env.DB),
+      adminConfigured: adminConfigured(c.env),
     }),
   )
 
-  app.use('/api/app/*', async (c, next) => {
-    const user = await authenticate(c.req.raw, c.env)
-    if (!user) return c.json({ error: 'Sign in required.' }, 401)
-    if (!['GET', 'HEAD'].includes(c.req.method)) {
-      const origin = appOrigin(c.req.raw, c.env)
-      if (!origin || !isSameOriginRequest(c.req.raw, origin))
-        return c.json({ error: 'Cross-origin request refused.' }, 403)
+  // --------------------------------------------------------------- sign in
+
+  const loginProblem = { error: 'That login and password do not match.' }
+
+  app.post('/api/auth/login', async (c) => {
+    if (!sameOrigin(c)) return c.json({ error: 'Cross-origin request refused.' }, 403)
+    const db = c.env.DB
+    if (!db)
+      return c.json(
+        { error: 'This app is still being set up. Please try again later.' },
+        503,
+      )
+    await ensureSchema(db)
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['login', 'password']))
+      return bad(c, 'Send a login and a password.')
+    const login = normalizeLogin(body.login)
+    const password = typeof body.password === 'string' ? body.password : ''
+    if (!login || !password) return bad(c, 'Send a login and a password.')
+    if (password.length > 200) return bad(c, 'That password is too long.')
+
+    const gate = `login:${login}`
+    const until = await lockedUntil(db, gate)
+    if (until > Date.now()) return tooMany(c, until)
+
+    // The app admin comes from the environment, never from a stored account.
+    if (adminConfigured(c.env) && login === adminLoginName(c.env)) {
+      const ok = await verifySecret(password, c.env.ADMIN_PASSWORD_HASH)
+      if (!ok) {
+        await noteFailure(db, gate)
+        return c.json(loginProblem, 401)
+      }
+      await clearFailures(db, gate)
+      const token = await createSession(db, {
+        accountId: null,
+        householdId: null,
+        role: 'admin',
+        ttlMs: ADMIN_SESSION_MS,
+      })
+      c.header('Set-Cookie', sessionCookie(token, secure(c), ADMIN_SESSION_MS))
+      return c.json({
+        user: resolve({
+          sub: 'admin',
+          name: 'App admin',
+          role: 'admin',
+          login,
+          sessionId: await hashToken(token),
+        }),
+      })
     }
+
+    const account = await accountByLogin(db, login)
+    // The comparison runs even without an account, so misses cost the same.
+    const ok = await verifySecret(password, account?.password_hash)
+    if (!account || account.disabled || !ok) {
+      await noteFailure(db, gate)
+      return c.json(loginProblem, 401)
+    }
+    await clearFailures(db, gate)
+    await db
+      .prepare('UPDATE accounts SET last_login_at = ? WHERE id = ?')
+      .bind(Date.now(), account.id)
+      .run()
+    const token = await createSession(db, {
+      accountId: account.id,
+      householdId: account.household_id,
+      role: account.role,
+      kidId: account.kid_id,
+    })
+    c.header('Set-Cookie', sessionCookie(token, secure(c)))
+    return c.json({
+      user: resolve({
+        sub: account.household_id ?? account.id,
+        name: account.name,
+        role: account.role,
+        kidId: account.kid_id,
+        login: account.login,
+        mustReset: Boolean(account.must_reset),
+        accountId: account.id,
+        sessionId: await hashToken(token),
+      }),
+    })
+  })
+
+  app.post('/api/auth/logout', async (c) => {
+    if (!sameOrigin(c)) return c.json({ error: 'Cross-origin request refused.' }, 403)
+    const token = sessionTokenFrom(c.req.raw)
+    if (token && c.env.DB) await deleteSession(c.env.DB, token)
+    c.header('Set-Cookie', clearSessionCookie(secure(c)))
+    return c.json({ ok: true })
+  })
+
+  /** A first sign-in with a temporary password lands here before anything else. */
+  app.post('/api/auth/password', async (c) => {
+    if (!sameOrigin(c)) return c.json({ error: 'Cross-origin request refused.' }, 403)
+    const db = c.env.DB
+    if (!db)
+      return c.json(
+        { error: 'This app is still being set up. Please try again later.' },
+        503,
+      )
+    const user = await who(c)
+    if (!user) return c.json({ error: 'Sign in required.' }, 401)
+    if (user.role === 'admin')
+      return bad(c, 'The app admin password lives in the environment, not here.')
+    if (!user.accountId) return bad(c, 'This account cannot set a password here.')
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['current', 'next']))
+      return bad(c, 'Send the current and the new password.')
+    const current = typeof body.current === 'string' ? body.current : ''
+    const next = typeof body.next === 'string' ? body.next : ''
+    const account = await db
+      .prepare('SELECT * FROM accounts WHERE id = ?')
+      .bind(user.accountId)
+      .first<AccountRow>()
+    if (!account) return c.json({ error: 'Sign in required.' }, 401)
+    const gate = `password:${account.id}`
+    const until = await lockedUntil(db, gate)
+    if (until > Date.now()) return tooMany(c, until)
+    if (!(await verifySecret(current, account.password_hash))) {
+      await noteFailure(db, gate)
+      return c.json({ error: 'The current password does not match.' }, 401)
+    }
+    const problem =
+      account.role === 'kid'
+        ? kidPasswordProblem(next)
+        : passwordProblem(next, account.login)
+    if (problem) return bad(c, problem)
+    if (next === current)
+      return bad(c, 'Choose a password you have not used here before.')
+    await clearFailures(db, gate)
+    await db
+      .prepare('UPDATE accounts SET password_hash = ?, must_reset = 0 WHERE id = ?')
+      .bind(await hashSecret(next), account.id)
+      .run()
+    // A new password signs every other device out.
+    await deleteOtherSessions(db, account.id, user.sessionId)
+    return c.json({ user: { ...user, mustReset: false } })
+  })
+
+  /** A kid on a shared tablet needs the grown-up PIN to reach parent view. */
+  app.post('/api/auth/unlock', async (c) => {
+    if (!sameOrigin(c)) return c.json({ error: 'Cross-origin request refused.' }, 403)
+    const db = c.env.DB
+    if (!db)
+      return c.json(
+        { error: 'This app is still being set up. Please try again later.' },
+        503,
+      )
+    const user = await who(c)
+    if (!user) return c.json({ error: 'Sign in required.' }, 401)
+    if (user.role === 'parent' || user.role === 'admin')
+      return c.json({ user })
+    if (!user.sessionId) return c.json(notAllowed, 403)
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['pin'])) return bad(c, 'Enter the grown-up PIN.')
+    const pin = typeof body.pin === 'string' ? body.pin.trim() : ''
+    if (!/^\d{4,8}$/.test(pin)) return bad(c, 'The PIN is 4 to 8 digits.')
+    const hash = await householdPin(db, user.sub)
+    if (!hash)
+      return bad(
+        c,
+        'No grown-up PIN is set yet. Ask a parent to add one in Setup → Access.',
+      )
+    const gate = `pin:${user.sub}`
+    const until = await lockedUntil(db, gate)
+    if (until > Date.now()) return tooMany(c, until)
+    if (!(await verifySecret(pin, hash))) {
+      await noteFailure(db, gate)
+      return c.json({ error: 'That PIN is not right.' }, 401)
+    }
+    await clearFailures(db, gate)
+    await setSessionUnlocked(db, user.sessionId, true)
+    return c.json({ user: { ...user, role: 'parent', unlocked: true } })
+  })
+
+  /** Back to the kid who is signed in on this device. */
+  app.post('/api/auth/lock', async (c) => {
+    if (!sameOrigin(c)) return c.json({ error: 'Cross-origin request refused.' }, 403)
+    const user = await who(c)
+    if (!user?.sessionId) return c.json({ error: 'Sign in required.' }, 401)
+    if (!user.kidId)
+      return bad(c, 'This session has no kid board to return to.')
+    if (!c.env.DB)
+      return c.json(
+        { error: 'This app is still being set up. Please try again later.' },
+        503,
+      )
+    await setSessionUnlocked(c.env.DB, user.sessionId, false)
+    return c.json({ user: { ...user, role: 'kid', unlocked: false } })
+  })
+
+  // What a signed-in kid may do: read the board, claim their own chores.
+  const kidRoutes = [
+    /^\/api\/app\/state$/,
+    /^\/api\/app\/chores\/[A-Za-z0-9-]+\/(complete|timer)$/,
+    /^\/api\/app\/rewards\/[A-Za-z0-9-]+\/redeem$/,
+  ]
+
+  app.use('/api/app/*', async (c, next) => {
+    const user = await who(c)
+    if (!user) return c.json({ error: 'Sign in required.' }, 401)
+    if (user.mustReset)
+      return c.json({ error: 'Choose a new password before using the board.' }, 403)
+    if (!['GET', 'HEAD'].includes(c.req.method) && !sameOrigin(c))
+      return c.json({ error: 'Cross-origin request refused.' }, 403)
+    if (user.role === 'admin')
+      return c.json(
+        { error: 'The app admin does not keep a board. Sign in as a parent.' },
+        403,
+      )
+    const db = c.env.DB
+    if (!db)
+      return c.json(
+        { error: 'This app is still being set up. Please try again later.' },
+        503,
+      )
+    if (user.role === 'kid') {
+      const path = new URL(c.req.url).pathname
+      if (!kidRoutes.some((route) => route.test(path)))
+        return c.json(notAllowed, 403)
+    }
+    await ensureSchema(db)
+    // A brand new board is loaded with the starter chores and an everyday rate.
+    await bootstrap(db, user.sub)
+    c.set('user', user)
+    c.set('db', db)
+    await next()
+  })
+
+  // ------------------------------------------------------- parent access
+
+  /** Kid logins and whether a grown-up PIN exists. Parents only. */
+  app.get('/api/app/access', async (c) => {
+    const user = c.get('user')
+    if (user.role !== 'parent') return c.json(notAllowed, 403)
+    const db = c.get('db')
+    return c.json({
+      logins: await kidLogins(db, user.sub),
+      hasPin: Boolean(await householdPin(db, user.sub)),
+    })
+  })
+
+  /** The PIN a kid needs to reach parent view on a shared device. */
+  app.post('/api/app/pin', async (c) => {
+    const user = c.get('user')
+    if (user.role !== 'parent') return c.json(notAllowed, 403)
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['pin', 'current']))
+      return bad(c, 'Send a PIN of 4 to 8 digits.')
+    const pin = typeof body.pin === 'string' ? body.pin.trim() : ''
+    const problem = pinProblem(pin)
+    if (problem) return bad(c, problem)
+    const db = c.get('db')
+    const existing = await householdPin(db, user.sub)
+    if (existing) {
+      const current = typeof body.current === 'string' ? body.current.trim() : ''
+      const gate = `pin:${user.sub}`
+      const until = await lockedUntil(db, gate)
+      if (until > Date.now()) return tooMany(c, until)
+      if (!(await verifySecret(current, existing))) {
+        await noteFailure(db, gate)
+        return c.json({ error: 'The current PIN is not right.' }, 401)
+      }
+      await clearFailures(db, gate)
+    }
+    await ensureHousehold(db, user.sub, user.name)
+    await db
+      .prepare('UPDATE households SET pin_hash = ? WHERE id = ?')
+      .bind(await hashSecret(pin), user.sub)
+      .run()
+    return c.json({ hasPin: true })
+  })
+
+  /** A parent sets the login and password a kid uses on their own device. */
+  app.post('/api/app/kids/:id/login', async (c) => {
+    const user = c.get('user')
+    if (user.role !== 'parent') return c.json(notAllowed, 403)
+    const db = c.get('db')
+    const kid = await db
+      .prepare('SELECT id, name FROM kids WHERE id = ? AND owner_sub = ?')
+      .bind(c.req.param('id'), user.sub)
+      .first<{ id: string; name: string }>()
+    if (!kid) return c.json({ error: 'Kid not found.' }, 404)
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['login', 'password']))
+      return bad(c, 'Send a login and a password for the kid.')
+    const login = normalizeLogin(body.login)
+    if (!login)
+      return bad(c, 'A login needs 3 to 40 letters, numbers, dots or dashes.')
+    if (login === adminLoginName(c.env))
+      return bad(c, 'That login belongs to the app admin.')
+    const password = typeof body.password === 'string' ? body.password : ''
+    const problem = kidPasswordProblem(password)
+    if (problem) return bad(c, problem)
+    const existing = await accountByKid(db, user.sub, kid.id)
+    const clash = await accountByLogin(db, login)
+    if (clash && clash.id !== existing?.id)
+      return bad(c, 'That login is already used by someone else.')
+    const hash = await hashSecret(password)
+    if (existing) {
+      await db
+        .prepare(
+          'UPDATE accounts SET login = ?, name = ?, password_hash = ?, must_reset = 0 WHERE id = ?',
+        )
+        .bind(login, kid.name, hash, existing.id)
+        .run()
+      // A new password signs the kid out wherever they were already signed in.
+      await deleteSessionsForAccount(db, existing.id)
+    } else {
+      await ensureHousehold(db, user.sub, user.name)
+      await db
+        .prepare(
+          `INSERT INTO accounts (id, household_id, role, login, name, password_hash, kid_id, must_reset, disabled, last_login_at, created_at)
+          VALUES (?, ?, 'kid', ?, ?, ?, ?, 0, 0, NULL, ?)`,
+        )
+        .bind(
+          crypto.randomUUID(),
+          user.sub,
+          login,
+          kid.name,
+          hash,
+          kid.id,
+          Date.now(),
+        )
+        .run()
+    }
+    return c.json({ logins: await kidLogins(db, user.sub) })
+  })
+
+  app.delete('/api/app/kids/:id/login', async (c) => {
+    const user = c.get('user')
+    if (user.role !== 'parent') return c.json(notAllowed, 403)
+    const db = c.get('db')
+    const existing = await accountByKid(db, user.sub, c.req.param('id'))
+    if (existing) {
+      await deleteSessionsForAccount(db, existing.id)
+      await db.prepare('DELETE FROM accounts WHERE id = ?').bind(existing.id).run()
+    }
+    return c.json({ logins: await kidLogins(db, user.sub) })
+  })
+
+  // -------------------------------------------------------------- admin
+
+  const adminWho = async (
+    c: Context<AppContext>,
+  ): Promise<Resolved | Response> => {
+    const user = await who(c)
+    if (!user) return c.json({ error: 'Sign in required.' }, 401)
+    if (user.role !== 'admin')
+      return c.json({ error: 'The app admin signs in here.' }, 403)
+    if (c.req.method !== 'GET' && !sameOrigin(c))
+      return c.json({ error: 'Cross-origin request refused.' }, 403)
     if (!c.env.DB)
       return c.json(
         { error: 'This app is still being set up. Please try again later.' },
         503,
       )
     await ensureSchema(c.env.DB)
-    // A brand new board is loaded with the starter chores and an everyday rate.
-    await bootstrap(c.env.DB, user.sub)
-    c.set('user', user)
-    c.set('db', c.env.DB)
-    await next()
+    return user
+  }
+
+  type ParentRow = {
+    id: string
+    name: string
+    login: string
+    must_reset: number
+    disabled: number
+    last_login_at: number | null
+    household_id: string | null
+    household_name: string | null
+    household_created: number | null
+    kids: number
+  }
+
+  const households = async (db: D1Database): Promise<HouseholdSummary[]> => {
+    const rows = await db
+      .prepare(
+        `SELECT a.id, a.name, a.login, a.must_reset, a.disabled, a.last_login_at,
+          a.household_id, h.name AS household_name, h.created_at AS household_created,
+          (SELECT COUNT(*) FROM kids k WHERE k.owner_sub = a.household_id) AS kids
+        FROM accounts a LEFT JOIN households h ON h.id = a.household_id
+        WHERE a.role = 'parent'
+        ORDER BY a.created_at DESC`,
+      )
+      .all<ParentRow>()
+    const byHousehold = new Map<string, HouseholdSummary>()
+    for (const row of rows.results ?? []) {
+      const id = row.household_id ?? row.id
+      const found = byHousehold.get(id) ?? {
+        id,
+        name: row.household_name ?? 'Household',
+        createdAt: Number(row.household_created) || 0,
+        kids: Number(row.kids) || 0,
+        parents: [],
+      }
+      found.parents.push({
+        id: row.id,
+        name: row.name,
+        login: row.login,
+        mustReset: Boolean(row.must_reset),
+        disabled: Boolean(row.disabled),
+        lastLoginAt: row.last_login_at ? Number(row.last_login_at) : null,
+      })
+      byHousehold.set(id, found)
+    }
+    return [...byHousehold.values()]
+  }
+
+  app.get('/api/admin/parents', async (c) => {
+    const user = await adminWho(c)
+    if (user instanceof Response) return user
+    return c.json({ households: await households(c.env.DB as D1Database) })
+  })
+
+  /** Invite a parent: they get a one-time password and set their own on first sign-in. */
+  app.post('/api/admin/parents', async (c) => {
+    const user = await adminWho(c)
+    if (user instanceof Response) return user
+    const db = c.env.DB as D1Database
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['household', 'name', 'login', 'password']))
+      return bad(c, 'Send a household name, a parent name and a login.')
+    const householdName = readText(body.household, 60)
+    if (!householdName)
+      return bad(c, 'A household name needs 1 to 60 characters.')
+    const name = readText(body.name, 40)
+    if (!name) return bad(c, 'A parent name needs 1 to 40 characters.')
+    const login = normalizeLogin(body.login)
+    if (!login)
+      return bad(c, 'A login needs 3 to 40 letters, numbers, dots or dashes.')
+    if (login === adminLoginName(c.env))
+      return bad(c, 'That login belongs to the app admin.')
+    if (await accountByLogin(db, login))
+      return bad(c, 'That login is already taken.')
+    const supplied =
+      typeof body.password === 'string' && body.password ? body.password : null
+    const password = supplied ?? temporaryPassword()
+    const problem = passwordProblem(password, login)
+    if (problem) return bad(c, problem)
+    const householdId = crypto.randomUUID()
+    const now = Date.now()
+    await db.batch([
+      db
+        .prepare(
+          'INSERT INTO households (id, name, pin_hash, created_at) VALUES (?, ?, NULL, ?)',
+        )
+        .bind(householdId, householdName, now),
+      db
+        .prepare(
+          `INSERT INTO accounts (id, household_id, role, login, name, password_hash, kid_id, must_reset, disabled, last_login_at, created_at)
+          VALUES (?, ?, 'parent', ?, ?, ?, NULL, 1, 0, NULL, ?)`,
+        )
+        .bind(crypto.randomUUID(), householdId, login, name, await hashSecret(password), now),
+    ])
+    return c.json({
+      households: await households(db),
+      invite: { login, password, household: householdName },
+    })
+  })
+
+  app.post('/api/admin/parents/:id/reset', async (c) => {
+    const user = await adminWho(c)
+    if (user instanceof Response) return user
+    const db = c.env.DB as D1Database
+    const account = await db
+      .prepare("SELECT * FROM accounts WHERE id = ? AND role = 'parent'")
+      .bind(c.req.param('id'))
+      .first<AccountRow>()
+    if (!account) return c.json({ error: 'Parent not found.' }, 404)
+    const password = temporaryPassword()
+    await db
+      .prepare(
+        'UPDATE accounts SET password_hash = ?, must_reset = 1, disabled = 0 WHERE id = ?',
+      )
+      .bind(await hashSecret(password), account.id)
+      .run()
+    await deleteSessionsForAccount(db, account.id)
+    return c.json({
+      households: await households(db),
+      invite: { login: account.login, password, household: account.name },
+    })
+  })
+
+  app.post('/api/admin/parents/:id/access', async (c) => {
+    const user = await adminWho(c)
+    if (user instanceof Response) return user
+    const db = c.env.DB as D1Database
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['disabled']) || typeof body.disabled !== 'boolean')
+      return bad(c, 'Say whether the parent is locked out.')
+    const account = await db
+      .prepare("SELECT * FROM accounts WHERE id = ? AND role = 'parent'")
+      .bind(c.req.param('id'))
+      .first<AccountRow>()
+    if (!account) return c.json({ error: 'Parent not found.' }, 404)
+    await db
+      .prepare('UPDATE accounts SET disabled = ? WHERE id = ?')
+      .bind(body.disabled ? 1 : 0, account.id)
+      .run()
+    if (body.disabled) await deleteSessionsForAccount(db, account.id)
+    return c.json({ households: await households(db) })
   })
 
   /** Every mutation answers with the whole family state. */
@@ -257,6 +800,15 @@ export function createApp(authenticate: Authenticate = currentUser) {
         .bind(owner, id),
       db
         .prepare('UPDATE chores SET kid_id = NULL WHERE owner_sub = ? AND kid_id = ?')
+        .bind(owner, id),
+      // A deleted kid loses their login and every device still holding it.
+      db
+        .prepare(
+          'DELETE FROM sessions WHERE account_id IN (SELECT id FROM accounts WHERE household_id = ? AND kid_id = ?)',
+        )
+        .bind(owner, id),
+      db
+        .prepare('DELETE FROM accounts WHERE household_id = ? AND kid_id = ?')
         .bind(owner, id),
       db.prepare('DELETE FROM kids WHERE owner_sub = ? AND id = ?').bind(owner, id),
     ])
@@ -406,6 +958,9 @@ export function createApp(authenticate: Authenticate = currentUser) {
       return bad(c, 'Say which kid did the chore.')
     const kidId = readId(body.kidId)
     if (!kidId) return bad(c, 'Say which kid did the chore.')
+    // A signed-in kid can only ever claim their own chores.
+    if (c.get('user').role === 'kid' && c.get('user').kidId !== kidId)
+      return c.json({ error: 'That is not your board.' }, 403)
     const db = c.get('db')
     const owner = c.get('user').sub
     const chore = await db
@@ -504,6 +1059,8 @@ export function createApp(authenticate: Authenticate = currentUser) {
       return bad(c, 'Say which kid is doing the chore.')
     const kidId = readId(body.kidId)
     if (!kidId) return bad(c, 'Say which kid is doing the chore.')
+    if (c.get('user').role === 'kid' && c.get('user').kidId !== kidId)
+      return c.json({ error: 'That is not your board.' }, 403)
     const db = c.get('db')
     const owner = c.get('user').sub
     const chore = await db
@@ -672,6 +1229,8 @@ export function createApp(authenticate: Authenticate = currentUser) {
       return bad(c, 'Say which kid wants the reward.')
     const kidId = readId(body.kidId)
     if (!kidId) return bad(c, 'Say which kid wants the reward.')
+    if (c.get('user').role === 'kid' && c.get('user').kidId !== kidId)
+      return c.json({ error: 'That is not your board.' }, 403)
     const db = c.get('db')
     const owner = c.get('user').sub
     const reward = await db

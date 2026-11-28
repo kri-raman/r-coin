@@ -1,8 +1,14 @@
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from 'bun:test'
 import { Miniflare } from 'miniflare'
 import { createApp } from '../src/worker/app'
+import { hashSecret } from '../src/worker/accounts'
 import { currentUser, type Env } from '../src/worker/auth'
-import type { AppState } from '../src/shared/types'
+import { ensureSchema } from '../src/worker/db'
+import type {
+  AppState,
+  HouseholdSummary,
+  SessionUser,
+} from '../src/shared/types'
 
 // workerd (and its first-run compile) can be slow to boot on a cold machine.
 setDefaultTimeout(120_000)
@@ -729,4 +735,265 @@ test('missing database reports setup and local preview identity never activates 
   expect(
     await currentUser(new Request('http://localhost:5000/'), {} as Env),
   ).toMatchObject({ sub: 'local-preview' })
+})
+
+/* ------------------------------------------------------------- accounts */
+
+type Live = {
+  call: (
+    path: string,
+    cookie?: string,
+    method?: string,
+    body?: unknown,
+  ) => Promise<Response>
+  login: (login: string, password: string) => Promise<Response>
+  cookieOf: (response: Response) => string
+}
+
+/** A second app wired to the real sign-in, so sessions and bcrypt are real. */
+function liveApp(extra: Partial<Env> = {}): Live {
+  const liveEnv: Env = { ...env, ...extra }
+  const instance = createApp(currentUser)
+  const call: Live['call'] = async (path, cookie, method = 'GET', body) =>
+    (await instance.request(
+      `https://app.example.test${path}`,
+      {
+        method,
+        headers: {
+          Origin: liveEnv.APP_ORIGIN ?? '',
+          'Content-Type': 'application/json',
+          ...(cookie ? { Cookie: cookie } : {}),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      },
+      liveEnv,
+    )) as Response
+  return {
+    call,
+    login: (login, password) =>
+      call('/api/auth/login', undefined, 'POST', { login, password }),
+    cookieOf: (response) =>
+      (response.headers.get('Set-Cookie') ?? '').split(';')[0] ?? '',
+  }
+}
+
+test('the environment admin invites a parent who must choose a new password', async () => {
+  const adminHash = await hashSecret('a very long admin passphrase')
+  const live = liveApp({ ADMIN_LOGIN: 'boss', ADMIN_PASSWORD_HASH: adminHash })
+
+  const wrong = await live.login('boss', 'not the password')
+  expect(wrong.status).toBe(401)
+  expect(((await wrong.json()) as { error: string }).error).toBe(
+    'That login and password do not match.',
+  )
+
+  const admin = await live.login('boss', 'a very long admin passphrase')
+  expect(admin.status).toBe(200)
+  expect(((await admin.json()) as { user: SessionUser }).user.role).toBe(
+    'admin',
+  )
+  const adminCookie = live.cookieOf(admin)
+  expect(adminCookie.startsWith('rcoin_session=')).toBe(true)
+
+  // The admin session reaches the admin routes, never a family board.
+  expect((await live.call('/api/app/state', adminCookie)).status).toBe(403)
+
+  const invited = await live.call('/api/admin/parents', adminCookie, 'POST', {
+    household: 'The Ramans',
+    name: 'Priya',
+    login: 'priya',
+  })
+  expect(invited.status).toBe(200)
+  const inviteBody = (await invited.json()) as {
+    households: HouseholdSummary[]
+    invite: { login: string; password: string }
+  }
+  expect(inviteBody.invite.password.length).toBeGreaterThanOrEqual(10)
+  expect(inviteBody.households[0]?.parents[0]?.mustReset).toBe(true)
+
+  const first = await live.login('priya', inviteBody.invite.password)
+  expect(first.status).toBe(200)
+  const firstUser = (await first.json()) as { user: SessionUser }
+  expect(firstUser.user.role).toBe('parent')
+  expect(firstUser.user.mustReset).toBe(true)
+  const parentCookie = live.cookieOf(first)
+
+  // Nothing opens until the one-time password is replaced.
+  expect((await live.call('/api/app/state', parentCookie)).status).toBe(403)
+
+  const changed = await live.call('/api/auth/password', parentCookie, 'POST', {
+    current: inviteBody.invite.password,
+    next: 'a much longer passphrase',
+  })
+  expect(changed.status).toBe(200)
+  expect(
+    ((await changed.json()) as { user: SessionUser }).user.mustReset,
+  ).toBe(false)
+  expect((await live.call('/api/app/state', parentCookie)).status).toBe(200)
+
+  // Only a bcrypt hash is ever stored, and the one-time flag is cleared.
+  const row = await env.DB!.prepare(
+    "SELECT password_hash, must_reset FROM accounts WHERE login = 'priya'",
+  ).first<{ password_hash: string; must_reset: number }>()
+  expect(row?.password_hash.startsWith('$2')).toBe(true)
+  expect(row?.password_hash).not.toContain('passphrase')
+  expect(row?.must_reset).toBe(0)
+
+  // A weak replacement is refused.
+  expect(
+    (
+      await live.call('/api/auth/password', parentCookie, 'POST', {
+        current: 'a much longer passphrase',
+        next: 'short',
+      })
+    ).status,
+  ).toBe(400)
+})
+
+test('a kid signs in with their own password and needs the parent PIN for parent view', async () => {
+  const live = liveApp()
+  await ensureSchema(env.DB!)
+  const household = 'house-accounts'
+  const now = Date.now()
+  await env.DB!.batch([
+    env.DB!.prepare(
+      "INSERT OR REPLACE INTO households (id, name, pin_hash, created_at) VALUES (?, 'Test house', NULL, ?)",
+    ).bind(household, now),
+    env.DB!.prepare(
+      `INSERT OR REPLACE INTO accounts (id, household_id, role, login, name, password_hash, kid_id, must_reset, disabled, last_login_at, created_at)
+      VALUES ('acc-dad', ?, 'parent', 'dad', 'Dad', ?, NULL, 0, 0, NULL, ?)`,
+    ).bind(household, await hashSecret('a long parent password'), now),
+  ])
+
+  const dad = await live.login('dad', 'a long parent password')
+  expect(dad.status).toBe(200)
+  const dadCookie = live.cookieOf(dad)
+
+  for (const name of ['Krono', 'Kimano'])
+    expect(
+      (await live.call('/api/app/kids', dadCookie, 'POST', { name })).status,
+    ).toBe(200)
+  const board = (await (
+    await live.call('/api/app/state', dadCookie)
+  ).json()) as { state: AppState }
+  const krono = board.state.kids.find((each) => each.name === 'Krono')!
+  const kimano = board.state.kids.find((each) => each.name === 'Kimano')!
+
+  for (const [kid, handle, password] of [
+    [krono, 'krono', '4392'],
+    [kimano, 'kimano', '5567'],
+  ] as const)
+    expect(
+      (
+        await live.call(`/api/app/kids/${kid.id}/login`, dadCookie, 'POST', {
+          login: handle,
+          password,
+        })
+      ).status,
+    ).toBe(200)
+
+  // A kid password is letters and numbers, and not a guess away.
+  expect(
+    (
+      await live.call(`/api/app/kids/${kimano.id}/login`, dadCookie, 'POST', {
+        login: 'kimano',
+        password: '1234',
+      })
+    ).status,
+  ).toBe(400)
+  // A login already in use is refused.
+  expect(
+    (
+      await live.call(`/api/app/kids/${kimano.id}/login`, dadCookie, 'POST', {
+        login: 'krono',
+        password: '5567',
+      })
+    ).status,
+  ).toBe(400)
+
+  expect((await live.call('/api/app/pin', dadCookie, 'POST', { pin: '8642' })).status).toBe(200)
+
+  const kid = await live.login('krono', '4392')
+  expect(kid.status).toBe(200)
+  const kidUser = (await kid.json()) as { user: SessionUser }
+  expect(kidUser.user.role).toBe('kid')
+  expect(kidUser.user.kidId).toBe(krono.id)
+  const kidCookie = live.cookieOf(kid)
+
+  // Kids read the board and claim their own chores, and nothing else.
+  expect((await live.call('/api/app/state', kidCookie)).status).toBe(200)
+  expect(
+    (await live.call('/api/app/kids', kidCookie, 'POST', { name: 'Sneaky' })).status,
+  ).toBe(403)
+  expect(
+    (await live.call('/api/app/pin', kidCookie, 'POST', { pin: '9999' })).status,
+  ).toBe(403)
+
+  const made = await live.call('/api/app/chores', dadCookie, 'POST', {
+    title: 'Feed the cat',
+    coins: 2,
+    kidId: null,
+    recurrence: 'anytime',
+    minutes: 0,
+  })
+  expect(made.status, await made.clone().text()).toBe(200)
+  const chore = (
+    (await made.json()) as { state: AppState }
+  ).state.chores.find((each) => each.title === 'Feed the cat')!
+  // Not their sibling's chore to claim.
+  expect(
+    (
+      await live.call(`/api/app/chores/${chore.id}/complete`, kidCookie, 'POST', {
+        kidId: kimano.id,
+      })
+    ).status,
+  ).toBe(403)
+  expect(
+    (
+      await live.call(`/api/app/chores/${chore.id}/complete`, kidCookie, 'POST', {
+        kidId: krono.id,
+      })
+    ).status,
+  ).toBe(200)
+
+  // Parent view opens only with the parent PIN.
+  expect(
+    (await live.call('/api/auth/unlock', kidCookie, 'POST', { pin: '1111' })).status,
+  ).toBe(401)
+  const unlocked = await live.call('/api/auth/unlock', kidCookie, 'POST', {
+    pin: '8642',
+  })
+  expect(unlocked.status).toBe(200)
+  const unlockedUser = (await unlocked.json()) as { user: SessionUser }
+  expect(unlockedUser.user.role).toBe('parent')
+  expect(unlockedUser.user.unlocked).toBe(true)
+  expect(
+    (await live.call('/api/app/kids', kidCookie, 'POST', { name: 'Sibling' })).status,
+  ).toBe(200)
+
+  const locked = await live.call('/api/auth/lock', kidCookie, 'POST')
+  expect(((await locked.json()) as { user: SessionUser }).user.role).toBe('kid')
+  expect(
+    (await live.call('/api/app/kids', kidCookie, 'POST', { name: 'Nope' })).status,
+  ).toBe(403)
+})
+
+test('repeated wrong passwords lock a login for a while', async () => {
+  const live = liveApp()
+  await ensureSchema(env.DB!)
+  await env.DB!.prepare(
+    `INSERT OR REPLACE INTO accounts (id, household_id, role, login, name, password_hash, kid_id, must_reset, disabled, last_login_at, created_at)
+    VALUES ('acc-locked', 'house-accounts', 'parent', 'locked-user', 'Locked', ?, NULL, 0, 0, NULL, ?)`,
+  )
+    .bind(await hashSecret('another long password'), Date.now())
+    .run()
+
+  for (let attempt = 0; attempt < 5; attempt += 1)
+    expect((await live.login('locked-user', 'wrong password')).status).toBe(401)
+
+  const sixth = await live.login('locked-user', 'another long password')
+  expect(sixth.status).toBe(429)
+  expect(((await sixth.json()) as { error: string }).error).toContain(
+    'Too many tries',
+  )
 })
