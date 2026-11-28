@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { AppState, Session, SessionUser } from '../shared/types'
+import { announce, stateSignature, type Note, type Viewer } from './live'
 import {
   AdminView,
   KidMode,
@@ -43,6 +44,14 @@ const TABS: { key: Tab; label: string }[] = [
   { key: 'parent', label: 'Parent' },
   { key: 'kids', label: 'Kids' },
 ]
+
+const BASE_TITLE = 'r-coin · chores & rewards'
+
+/** How often an open board asks the worker for changes. */
+const LIVE_EVERY_MS = 10_000
+
+/** How long a note stays on screen before it fades away on its own. */
+const NOTE_LIFETIME_MS = 9_000
 
 function App() {
   const [session, setSession] = useState<Session | null>(null)
@@ -114,6 +123,115 @@ function App() {
   }, [])
 
   const user = session?.user ?? null
+
+  const [notes, setNotes] = useState<Note[]>([])
+  const latest = useRef<AppState | null>(null)
+  const working = useRef(false)
+  const viewer = useRef<Viewer | null>(null)
+
+  // The board on screen decides what is worth announcing.
+  const liveViewer: Viewer | null =
+    !user || user.role === 'admin'
+      ? null
+      : user.role === 'kid'
+        ? user.kidId
+          ? { role: 'kid', kidId: user.kidId }
+          : { role: 'parent' }
+        : hashKid
+          ? { role: 'kid', kidId: hashKid }
+          : { role: 'parent' }
+
+  useEffect(() => {
+    latest.current = state
+  }, [state])
+
+  useEffect(() => {
+    working.current = busy
+  }, [busy])
+
+  useEffect(() => {
+    viewer.current = liveViewer
+  }, [liveViewer])
+
+  const signedIn = Boolean(
+    user && user.role !== 'admin' && !user.mustReset && session?.database,
+  )
+
+  // A second tablet or phone can change the board at any time: refresh quietly,
+  // then say what happened — a kid finished a chore, a grown-up approved one.
+  useEffect(() => {
+    if (!signedIn) return
+    let stopped = false
+    let timer = 0
+
+    const pull = async () => {
+      if (working.current) return
+      try {
+        const result = await request<{ state: AppState }>('/api/app/state')
+        if (stopped) return
+        const next = normalize(result.state)
+        const prev = latest.current
+        if (prev && stateSignature(prev) === stateSignature(next)) return
+        const who = viewer.current
+        if (prev && who) {
+          const fresh = announce(prev, next, who)
+          if (fresh.length) {
+            setNotes((current) => [...fresh, ...current].slice(0, 3))
+            for (const note of fresh)
+              window.setTimeout(() => {
+                setNotes((list) => list.filter((each) => each.id !== note.id))
+              }, NOTE_LIFETIME_MS)
+          }
+        }
+        latest.current = next
+        setState(next)
+        // A parent who wandered to another tab still sees the count.
+        if (who?.role === 'parent' && document.visibilityState === 'hidden') {
+          const waiting = next.completions.length + next.redemptions.length
+          document.title = waiting ? `(${waiting}) ${BASE_TITLE}` : BASE_TITLE
+        }
+      } catch {
+        // A dropped poll is not something the family needs to see.
+      }
+    }
+
+    const wake = () => {
+      if (document.visibilityState !== 'visible') return
+      document.title = BASE_TITLE
+      void pull()
+    }
+
+    void pull()
+    timer = window.setInterval(() => void pull(), LIVE_EVERY_MS)
+    document.addEventListener('visibilitychange', wake)
+    window.addEventListener('focus', wake)
+    return () => {
+      stopped = true
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', wake)
+      window.removeEventListener('focus', wake)
+      document.title = BASE_TITLE
+    }
+  }, [signedIn])
+
+  const toasts = notes.length ? (
+    <div className="toasts" aria-live="polite">
+      {notes.map((note) => (
+        <div key={note.id} className={`toast is-${note.tone}`}>
+          <span>{note.text}</span>
+          <button
+            className="toast-close"
+            aria-label="Dismiss"
+            onClick={() =>
+              setNotes((list) => list.filter((each) => each.id !== note.id))
+            }
+          >
+            ×
+          </button>
+        </div>
+      ))}
+    </div>
+  ) : null
 
   const adopt = (next: SessionUser) => {
     setSession((current) => (current ? { ...current, user: next } : current))
@@ -242,17 +360,20 @@ function App() {
 
   if (kid && state)
     return (
-      <KidMode
-        state={state}
-        kid={kid}
-        send={send}
-        busy={busy}
-        exitLabel={user.role === 'kid' ? 'Grown-ups' : 'Done'}
-        onExit={() => {
-          if (user.role === 'kid') setAskingPin(true)
-          else window.location.hash = ''
-        }}
-      />
+      <>
+        <KidMode
+          state={state}
+          kid={kid}
+          send={send}
+          busy={busy}
+          exitLabel={user.role === 'kid' ? 'Grown-ups' : 'Done'}
+          onExit={() => {
+            if (user.role === 'kid') setAskingPin(true)
+            else window.location.hash = ''
+          }}
+        />
+        {toasts}
+      </>
     )
 
   if (user.role === 'kid' && !state)
@@ -332,6 +453,8 @@ function App() {
           Chores pay out only when a grown-up approves them.
         </span>
       </footer>
+
+      {toasts}
     </div>
   )
 }
