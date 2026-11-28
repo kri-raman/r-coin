@@ -1,7 +1,17 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="golden-hour">
   <head>
     <meta charset="UTF-8" />
+    <!-- The theme must land before first paint, or the board flashes. -->
+    <script>
+      try {
+        var saved = localStorage.getItem('rcoin-theme')
+        if (saved) document.documentElement.dataset.theme = saved
+        var meta = document.querySelector('meta[name="theme-color"]')
+        if (meta && document.documentElement.dataset.theme === 'golden-hour')
+          meta.setAttribute('content', '#EEEDC9')
+      } catch (error) {}
+    </script>
     <meta
       name="viewport"
       content="width=device-width, initial-scale=1, viewport-fit=cover"
@@ -10,7 +20,7 @@
       name="description"
       content="r-coin: track kids' chores with your own coin values, approve them, and let the r-coins buy rewards you choose."
     />
-    <meta name="theme-color" content="#FAF5EA" />
+    <meta name="theme-color" content="#EEEDC9" />
     <title>r-coin · chores &amp; rewards</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />

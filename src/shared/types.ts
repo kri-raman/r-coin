@@ -133,6 +133,8 @@ export type AppState = {
   timers: ChoreTimer[]
   /** IANA name the household's days and weeks are counted in. */
   timezone: string
+  /** 0 (Sunday) to 6 (Saturday): the day a repeating week starts on. */
+  weekStart: number
   /** Whether this worker can store the photos kids send with a claim. */
   photos: boolean
 }

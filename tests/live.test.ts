@@ -30,6 +30,7 @@ const empty = (): AppState => ({
   rates: [],
   timers: [],
   timezone: 'UTC',
+  weekStart: 1,
   photos: false,
 })
 

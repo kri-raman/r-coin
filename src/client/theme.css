@@ -1,0 +1,149 @@
+/*
+ * Themes for r-coin.
+ *
+ * Every colour in the app resolves from the tokens below; style.css only ever
+ * uses var(--…) names. A theme is one block of values, switched with
+ * <html data-theme="…"> and remembered in localStorage. To try another style,
+ * copy a block, change the values, and add its id to THEMES in extras.tsx.
+ *
+ * Shared, non-colour tokens live in the first block so themes only restate what
+ * makes them look different.
+ */
+
+:root {
+  --font-display: 'Bricolage Grotesque', ui-sans-serif, system-ui, sans-serif;
+  --font-body: 'Source Sans 3', ui-sans-serif, system-ui, -apple-system,
+    'Segoe UI', sans-serif;
+  --radius: 18px;
+  --radius-sm: 12px;
+  --gap: 16px;
+  --pad: clamp(16px, 2.2vw, 24px);
+  --tap: 44px;
+  --dot-size: 26px;
+}
+
+/* ------------------------------------------------------------- golden hour
+ * Amber #FFBF00 as the one accent, old gold #CFB53B as its shadow, mauve
+ * #E0B0FF as the tertiary and the sampled #EEEDC9 as paper. Amber is a fill
+ * colour, never text: links use the darker gold so they stay readable.
+ */
+:root,
+:root[data-theme='golden-hour'] {
+  color-scheme: light;
+
+  --paper: #eeedc9;
+  --paper-deep: #e3e1b2;
+  --card: #fbfaeb;
+  --ink: #241d0b;
+  --ink-soft: #5d5326;
+  --line: #d9d6a8;
+  --line-strong: #bcb784;
+
+  --accent: #ffbf00;
+  --accent-soft: #ffeaa6;
+  --accent-ink: #3a2a00;
+  --accent-text: #7a5c00;
+  --accent-line: #e2c46a;
+
+  --coin-1: #ffd34d;
+  --coin-2: #f0a500;
+  --coin-ring: rgba(58, 42, 0, 0.24);
+
+  --danger: #8e3324;
+  --danger-soft: #f7dfd3;
+  --danger-line: #dfb3a1;
+  --danger-ink: #5f1a10;
+  --ok: #2f6a3d;
+
+  --on-accent: #2a1f00;
+  --notice-ink: #4a3600;
+  --input-bg: #fffef7;
+  --placeholder: #6c6234;
+  --topbar: rgba(238, 237, 201, 0.92);
+  --dot: rgba(36, 29, 11, 0.06);
+  --glow: #f8f6d9;
+  --shadow-color: rgba(36, 29, 11, 0.5);
+
+  --sched-bg: #e6efc9;
+  --sched-line: #cbd89b;
+  --streak-bg: #f0d9ff;
+  --streak-line: #d9b0f5;
+  --streak-ink: #4a2160;
+  --toast-gain: #37582f;
+  --toast-spend: #7a2d22;
+  --toast-close: rgba(255, 255, 255, 0.18);
+
+  /* Kid identity colours, pulled toward the golden-hour family. */
+  --coral: #b4552f;
+  --teal: #2f6b5e;
+  --indigo: #4a4a8f;
+  --plum: #7b3f86;
+  --olive: #5f6f22;
+  --sky: #2f6a86;
+  --sun: #a8730a;
+  --berry: #96395c;
+}
+
+/* ---------------------------------------------------------------- daylight
+ * The original warm-sand board: ochre accent on cream.
+ */
+:root[data-theme='daylight'] {
+  color-scheme: light;
+
+  --paper: #faf5ea;
+  --paper-deep: #f1e8d6;
+  --card: #fffdf7;
+  --ink: #211b14;
+  --ink-soft: #5e5344;
+  --line: #e6dac4;
+  --line-strong: #cfbe9f;
+
+  --accent: #a85b0c;
+  --accent-soft: #f7e2c0;
+  --accent-ink: #3b2204;
+  --accent-text: #a85b0c;
+  --accent-line: #e6c794;
+
+  --coin-1: #f2c165;
+  --coin-2: #d98a1e;
+  --coin-ring: rgba(59, 34, 4, 0.24);
+
+  --danger: #9e3a2c;
+  --danger-soft: #f8e2dc;
+  --danger-line: #e3b6aa;
+  --danger-ink: #6d2016;
+  --ok: #2c6647;
+
+  --on-accent: #fff8ea;
+  --notice-ink: #52300a;
+  --input-bg: #ffffff;
+  --placeholder: #6b6051;
+  --topbar: rgba(250, 245, 234, 0.9);
+  --dot: rgba(33, 27, 20, 0.05);
+  --glow: #fff7e6;
+  --shadow-color: rgba(33, 27, 20, 0.55);
+
+  --sched-bg: #eef2e2;
+  --sched-line: #d8e0bf;
+  --streak-bg: #fbe8d3;
+  --streak-line: #eccfa9;
+  --streak-ink: #6b3a0a;
+  --toast-gain: #24503a;
+  --toast-spend: #6b2f28;
+  --toast-close: rgba(255, 255, 255, 0.16);
+
+  --coral: #c24e38;
+  --teal: #16786b;
+  --indigo: #3f49a8;
+  --plum: #8a3f84;
+  --olive: #5f7128;
+  --sky: #2a6e9e;
+  --sun: #a8700c;
+  --berry: #a03e5c;
+}
+
+/* Composed tokens read the theme values above, so they follow the switch. */
+:root {
+  --shadow: 0 1px 0 var(--line-strong),
+    0 22px 40px -38px var(--shadow-color);
+}

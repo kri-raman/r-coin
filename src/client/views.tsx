@@ -36,6 +36,7 @@ import {
   RecentPayouts,
   shrinkPhoto,
   StreakChip,
+  ThemePicker,
 } from './extras'
 
 export type Send = (
@@ -327,6 +328,8 @@ export function SetupPanel({ state, send, busy }: ViewProps) {
       {tab === 'access' && <AccessTab state={state} />}
       {tab === 'house' && (
         <div className="settings">
+          <h3 className="foot-h">Look</h3>
+          <ThemePicker />
           <h3 className="foot-h">House clock</h3>
           <HouseClockTab state={state} send={send} busy={busy} />
           <h3 className="foot-h">Other grown-ups</h3>

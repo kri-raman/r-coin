@@ -487,6 +487,62 @@ export function RecapTile({ state }: { state: AppState }) {
   )
 }
 
+/* ------------------------------------------------------------------- themes */
+
+/** One entry per theme block in theme.css. */
+export const THEMES = [
+  {
+    id: 'golden-hour',
+    label: 'Golden hour',
+    hint: 'Amber, old gold and mauve',
+    paper: '#EEEDC9',
+  },
+  {
+    id: 'daylight',
+    label: 'Daylight',
+    hint: 'Warm sand and ochre',
+    paper: '#FAF5EA',
+  },
+]
+
+function readTheme(): string {
+  return document.documentElement.dataset.theme || THEMES[0]!.id
+}
+
+export function ThemePicker() {
+  const [current, setCurrent] = useState(readTheme)
+
+  const choose = (id: string, paper: string) => {
+    document.documentElement.dataset.theme = id
+    try {
+      localStorage.setItem('rcoin-theme', id)
+    } catch {
+      // A private window without storage still gets the look for this visit.
+    }
+    document
+      .querySelector('meta[name="theme-color"]')
+      ?.setAttribute('content', paper)
+    setCurrent(id)
+  }
+
+  return (
+    <div className="theme-picker" role="group" aria-label="Theme">
+      {THEMES.map((theme) => (
+        <button
+          key={theme.id}
+          className={current === theme.id ? 'theme-chip is-on' : 'theme-chip'}
+          aria-pressed={current === theme.id}
+          onClick={() => choose(theme.id, theme.paper)}
+        >
+          <span className={`theme-dot theme-${theme.id}`} aria-hidden="true" />
+          <strong>{theme.label}</strong>
+          <span className="tiny muted">{theme.hint}</span>
+        </button>
+      ))}
+    </div>
+  )
+}
+
 /* ----------------------------------------------------------------- settings */
 
 const FALLBACK_ZONES = [
@@ -519,7 +575,9 @@ function zones(): string[] {
   try {
     const all = (Intl as unknown as { supportedValuesOf?: (key: string) => string[] })
       .supportedValuesOf?.('timeZone')
-    if (all && all.length) return all
+    // UTC is a valid setting but is not in the browser's list of city zones.
+    if (all && all.length)
+      return all.includes('UTC') ? all : ['UTC', ...all]
   } catch {
     // Older browsers: the short list still covers most families.
   }
@@ -538,7 +596,7 @@ export function HouseClockTab({
   busy: boolean
 }) {
   const [timezone, setTimezone] = useState(state.timezone)
-  const [weekStart, setWeekStart] = useState(String(new Date().getDay()))
+  const [weekStart, setWeekStart] = useState(String(state.weekStart))
   const [saved, setSaved] = useState('')
 
   async function save(event: FormEvent) {

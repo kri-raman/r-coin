@@ -658,6 +658,7 @@ export async function loadState(
     runs,
     timers: rows<TimerRow>(9).map(mapTimer),
     timezone,
+    weekStart,
     photos: Boolean(options.photos),
   }
 }

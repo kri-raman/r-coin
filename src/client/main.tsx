@@ -14,6 +14,7 @@ import {
 } from './views'
 import { HistoryView } from './extras'
 import type { Send } from './views'
+import './theme.css'
 import './style.css'
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -34,6 +35,7 @@ const normalize = (state: AppState): AppState => ({
   timers: state.timers ?? [],
   goals: state.goals ?? [],
   timezone: state.timezone ?? 'UTC',
+  weekStart: state.weekStart ?? 1,
   photos: Boolean(state.photos),
   kids: (state.kids ?? []).map((kid) => ({
     ...kid,
