@@ -49,6 +49,7 @@ import {
   nextDueAt,
   RECURRENCES,
 } from './db'
+import { allowedFor, canTouchKid, NOT_YOURS } from './policy'
 import type { HouseholdSummary, Recurrence } from '../shared/types'
 
 type AppContext = {
@@ -385,13 +386,6 @@ export function createApp(authenticate: Authenticate = currentUser) {
     return c.json({ user: { ...user, role: 'kid', unlocked: false } })
   })
 
-  // What a signed-in kid may do: read the board, claim their own chores.
-  const kidRoutes = [
-    /^\/api\/app\/state$/,
-    /^\/api\/app\/chores\/[A-Za-z0-9-]+\/(complete|timer)$/,
-    /^\/api\/app\/rewards\/[A-Za-z0-9-]+\/redeem$/,
-  ]
-
   app.use('/api/app/*', async (c, next) => {
     const user = await who(c)
     if (!user) return c.json({ error: 'Sign in required.' }, 401)
@@ -410,11 +404,12 @@ export function createApp(authenticate: Authenticate = currentUser) {
         { error: 'This app is still being set up. Please try again later.' },
         503,
       )
-    if (user.role === 'kid') {
-      const path = new URL(c.req.url).pathname
-      if (!kidRoutes.some((route) => route.test(path)))
-        return c.json(notAllowed, 403)
-    }
+    // Who may call a route is declared once, in policy.ts. Anything else is
+    // closed to everyone, so a new handler has to state its audience.
+    const allowed = allowedFor(c.req.method, c.req.path)
+    if (!allowed) return c.json({ error: 'Endpoint not found.' }, 404)
+    if (allowed === 'parent' && user.role !== 'parent')
+      return c.json(notAllowed, 403)
     await ensureSchema(db)
     // A brand new board is loaded with the starter chores and an everyday rate.
     await bootstrap(db, user.sub)
@@ -428,7 +423,6 @@ export function createApp(authenticate: Authenticate = currentUser) {
   /** Kid logins and whether a grown-up PIN exists. Parents only. */
   app.get('/api/app/access', async (c) => {
     const user = c.get('user')
-    if (user.role !== 'parent') return c.json(notAllowed, 403)
     const db = c.get('db')
     return c.json({
       logins: await kidLogins(db, user.sub),
@@ -439,7 +433,6 @@ export function createApp(authenticate: Authenticate = currentUser) {
   /** The PIN a kid needs to reach parent view on a shared device. */
   app.post('/api/app/pin', async (c) => {
     const user = c.get('user')
-    if (user.role !== 'parent') return c.json(notAllowed, 403)
     const body = readBody(await c.req.json().catch(() => null))
     if (!body || !onlyKeys(body, ['pin', 'current']))
       return bad(c, 'Send a PIN of 4 to 8 digits.')
@@ -470,7 +463,6 @@ export function createApp(authenticate: Authenticate = currentUser) {
   /** A parent sets the login and password a kid uses on their own device. */
   app.post('/api/app/kids/:id/login', async (c) => {
     const user = c.get('user')
-    if (user.role !== 'parent') return c.json(notAllowed, 403)
     const db = c.get('db')
     const kid = await db
       .prepare('SELECT id, name FROM kids WHERE id = ? AND owner_sub = ?')
@@ -525,7 +517,6 @@ export function createApp(authenticate: Authenticate = currentUser) {
 
   app.delete('/api/app/kids/:id/login', async (c) => {
     const user = c.get('user')
-    if (user.role !== 'parent') return c.json(notAllowed, 403)
     const db = c.get('db')
     const existing = await accountByKid(db, user.sub, c.req.param('id'))
     if (existing) {
@@ -959,8 +950,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
     const kidId = readId(body.kidId)
     if (!kidId) return bad(c, 'Say which kid did the chore.')
     // A signed-in kid can only ever claim their own chores.
-    if (c.get('user').role === 'kid' && c.get('user').kidId !== kidId)
-      return c.json({ error: 'That is not your board.' }, 403)
+    if (!canTouchKid(c.get('user'), kidId)) return c.json(NOT_YOURS, 403)
     const db = c.get('db')
     const owner = c.get('user').sub
     const chore = await db
@@ -1059,8 +1049,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
       return bad(c, 'Say which kid is doing the chore.')
     const kidId = readId(body.kidId)
     if (!kidId) return bad(c, 'Say which kid is doing the chore.')
-    if (c.get('user').role === 'kid' && c.get('user').kidId !== kidId)
-      return c.json({ error: 'That is not your board.' }, 403)
+    if (!canTouchKid(c.get('user'), kidId)) return c.json(NOT_YOURS, 403)
     const db = c.get('db')
     const owner = c.get('user').sub
     const chore = await db
@@ -1228,8 +1217,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
       return bad(c, 'Say which kid wants the reward.')
     const kidId = readId(body.kidId)
     if (!kidId) return bad(c, 'Say which kid wants the reward.')
-    if (c.get('user').role === 'kid' && c.get('user').kidId !== kidId)
-      return c.json({ error: 'That is not your board.' }, 403)
+    if (!canTouchKid(c.get('user'), kidId)) return c.json(NOT_YOURS, 403)
     const db = c.get('db')
     const owner = c.get('user').sub
     const reward = await db
