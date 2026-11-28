@@ -574,6 +574,325 @@ export function ThemePicker() {
   )
 }
 
+/* --------------------------------------------------------------------- safe */
+
+/** A piggy bank with a coin going in: the mark the safe panel folds shut with. */
+function SafeGlyph() {
+  return (
+    <svg
+      className="safe-glyph"
+      viewBox="0 0 48 48"
+      aria-hidden="true"
+      focusable="false"
+    >
+      {/* Coin dropping into the slot. */}
+      <circle
+        cx="20"
+        cy="11.4"
+        r="2.5"
+        fill="var(--accent-soft)"
+        stroke="currentColor"
+        strokeWidth="1.8"
+      />
+      {/* Body. */}
+      <ellipse
+        cx="23"
+        cy="26.5"
+        rx="14"
+        ry="10"
+        fill="var(--accent-soft)"
+        stroke="currentColor"
+        strokeWidth="2.4"
+      />
+      {/* Ear. */}
+      <path
+        d="M29.8 17.6 L32.5 13.8 L34.3 18.6 Z"
+        fill="var(--accent-soft)"
+        stroke="currentColor"
+        strokeWidth="2.2"
+        strokeLinejoin="round"
+      />
+      {/* Snout and nostrils. */}
+      <ellipse
+        cx="36.5"
+        cy="27.5"
+        rx="4"
+        ry="3.2"
+        fill="var(--card)"
+        stroke="currentColor"
+        strokeWidth="2.2"
+      />
+      <circle cx="35.4" cy="27.5" r="0.75" fill="currentColor" />
+      <circle cx="37.8" cy="27.5" r="0.75" fill="currentColor" />
+      {/* Eye, slot, legs, curly tail. */}
+      <circle cx="30.5" cy="23" r="1.3" fill="currentColor" />
+      <path d="M16.5 18.4h7" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" />
+      <path
+        d="M15 36.2v3.4M28 36.2v3.4"
+        stroke="currentColor"
+        strokeWidth="2.4"
+        strokeLinecap="round"
+      />
+      <path
+        d="M9.5 22.5c-2.6-0.6-3.6-3.4-1.4-4.8"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+      />
+    </svg>
+  )
+}
+
+/**
+ * What one kid has tucked away, and a way to put more in. It starts folded shut
+ * so the board stays calm: the vault mark and the running total are the whole
+ * panel until the kid peeks in.
+ */
+export function SafeTile({
+  state,
+  kid,
+  send,
+  busy,
+}: {
+  state: AppState
+  kid: Kid
+  send: Send
+  busy: boolean
+}) {
+  const [amount, setAmount] = useState('')
+  const [open, setOpen] = useState(false)
+  const held = state.safe.filter((deposit) => deposit.kidId === kid.id)
+  const value = held.reduce((sum, deposit) => sum + deposit.value, 0)
+  const worth = Math.round(value * 10) / 10
+
+  return (
+    <div className={`safe${open ? ' is-open' : ''}`}>
+      <button
+        type="button"
+        className="safe-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen((was) => !was)}
+      >
+        <SafeGlyph />
+        <span className="safe-tally">
+          <span className="eyebrow">The safe</span>
+          <strong>{worth.toFixed(1)} r-coins</strong>
+        </span>
+        <span className="tag tag-sched">{state.safeRate}% a day</span>
+        <span className="safe-more tiny muted">{open ? 'Hide' : 'Peek in'}</span>
+      </button>
+      {open ? (
+        <div className="safe-body">
+          <p className="tiny muted">
+            Coins in the safe grow every day they stay there. A grown-up opens it
+            at vacation or birthday time.
+          </p>
+          {held.length ? (
+            <ul className="safe-list">
+              {held.map((deposit) => (
+                <li key={deposit.id}>
+                  {deposit.amount} put in {shortDate(deposit.createdAt)} now worth{' '}
+                  <strong>{deposit.value.toFixed(1)}</strong>
+                  <span className="tiny muted"> at {deposit.rate}% a day</span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          <form
+            className="safe-form"
+            onSubmit={async (event) => {
+              event.preventDefault()
+              const coins = Number(amount)
+              if (!Number.isFinite(coins) || coins < 1) return
+              const ok = await send('/api/app/safe/deposit', 'POST', {
+                kidId: kid.id,
+                amount: coins,
+              })
+              if (ok) setAmount('')
+            }}
+          >
+            <label className="field">
+              <span>Move into the safe ({kid.balance} in your wallet)</span>
+              <input
+                type="number"
+                min={1}
+                max={Math.max(1, kid.balance)}
+                value={amount}
+                onChange={(event) => setAmount(event.target.value)}
+                placeholder="10"
+                inputMode="numeric"
+              />
+            </label>
+            <button
+              className="btn btn-small"
+              disabled={
+                busy ||
+                !amount ||
+                Number(amount) < 1 ||
+                Number(amount) > kid.balance
+              }
+            >
+              Put it in
+            </button>
+          </form>
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+/** The parent's view: the daily rate, what each kid holds, and opening a safe. */
+export function SafeAdmin({
+  state,
+  send,
+  busy,
+}: {
+  state: AppState
+  send: Send
+  busy: boolean
+}) {
+  const [rate, setRate] = useState(String(state.safeRate))
+  const [label, setLabel] = useState('Vacation')
+
+  return (
+    <div className="safe-admin">
+      <div className="safe-head">
+        <h3 className="foot-h">The safe</h3>
+        <span className="spacer" />
+        <form
+          className="safe-rate"
+          onSubmit={(event) => {
+            event.preventDefault()
+            void send('/api/app/safe/rate', 'PATCH', { rate: Number(rate) })
+          }}
+        >
+          <label className="field">
+            <span>Growth a day (%)</span>
+            <input
+              type="number"
+              min={0}
+              max={10}
+              step={0.1}
+              value={rate}
+              onChange={(event) => setRate(event.target.value)}
+            />
+          </label>
+          <button className="btn btn-small btn-ghost" disabled={busy}>
+            Save rate
+          </button>
+        </form>
+      </div>
+      <p className="tiny muted">
+        New deposits earn this rate; coins already in keep the rate they went in
+        at. Opening the safe returns the coins and their growth to the wallet.
+      </p>
+      <label className="field safe-label">
+        <span>Open it for</span>
+        <input
+          value={label}
+          onChange={(event) => setLabel(event.target.value)}
+          maxLength={40}
+          placeholder="Vacation"
+        />
+      </label>
+      <ul className="safe-list">
+        {state.kids.map((kid) => {
+          const held = state.safe.filter((deposit) => deposit.kidId === kid.id)
+          const worth =
+            Math.round(held.reduce((sum, deposit) => sum + deposit.value, 0) * 10) /
+            10
+          return (
+            <li className="safe-row" key={kid.id}>
+              <Avatar kid={kid} size="sm" />
+              <strong>{kid.name}</strong>
+              <span className="tiny muted">{worth.toFixed(1)} r-coins</span>
+              <span className="spacer" />
+              {held.length ? (
+                <button
+                  className="btn btn-small"
+                  disabled={busy || worth < 1}
+                  onClick={() =>
+                    void send('/api/app/safe/release', 'POST', {
+                      kidId: kid.id,
+                      label: label.trim() || 'A present',
+                    })
+                  }
+                >
+                  Open for {label.trim() || 'a present'}
+                </button>
+              ) : (
+                <span className="tag tag-quiet">Empty</span>
+              )}
+            </li>
+          )
+        })}
+      </ul>
+    </div>
+  )
+}
+
+/** Turning r-coins into money: the rate lives behind this button. */
+export function CashRedeem({
+  state,
+  kid,
+  send,
+  busy,
+}: {
+  state: AppState
+  kid: Kid
+  send: Send
+  busy: boolean
+}) {
+  const [open, setOpen] = useState(false)
+  const rate = state.rates.find((each) => each.active) ?? null
+  if (!rate) return null
+  const waiting = state.cashOuts.find((ask) => ask.kidId === kid.id) ?? null
+  const worth = Math.round(kid.balance * rate.multiplier * 100) / 100
+
+  return (
+    <div className="cash-redeem">
+      <button
+        className="btn btn-small btn-ghost"
+        aria-expanded={open}
+        onClick={() => setOpen((was) => !was)}
+      >
+        Redeem for money
+      </button>
+      {open ? (
+        <div className="cash-panel">
+          <p className="tiny muted">
+            {rate.label} rate set by a grown-up: 1 r-coin = {rate.currency}
+            {rate.multiplier.toFixed(2)}
+          </p>
+          <p>
+            <strong>
+              {kid.balance} r-coin{kid.balance === 1 ? '' : 's'} ≈ {rate.currency}
+              {worth.toFixed(2)}
+            </strong>
+          </p>
+          {waiting ? (
+            <span className="tag">
+              Asked for {waiting.currency}
+              {waiting.amount.toFixed(2)} — waiting for a grown-up
+            </span>
+          ) : (
+            <button
+              className="btn btn-small btn-coin"
+              disabled={busy || kid.balance < 1 || !kid.balance}
+              onClick={() =>
+                void send('/api/app/cash-outs', 'POST', { kidId: kid.id })
+              }
+            >
+              Ask for the money
+            </button>
+          )}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
 /* ----------------------------------------------------------------- passkeys */
 
 /**
@@ -804,7 +1123,8 @@ export function PasskeyPanel() {
         </form>
       ) : (
         <p className="muted tiny">
-          This browser cannot create passkeys. Your password still works.
+          Passkeys need the app’s https address in a browser that supports them.
+          Open that address on this device, or keep using your password.
         </p>
       )}
 

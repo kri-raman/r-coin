@@ -31,6 +31,7 @@ import {
 } from './ui'
 import {
   BreakButton,
+  CashRedeem,
   CoParentPanel,
   goalOf,
   GoalForm,
@@ -39,6 +40,8 @@ import {
   LedgerTile,
   PasskeyPanel,
   RecentPayouts,
+  SafeAdmin,
+  SafeTile,
   shrinkPhoto,
   StreakChip,
   ThemePicker,
@@ -96,6 +99,7 @@ function GoalsOverview({ state, send, busy }: ViewProps) {
           </div>
         ))}
       </div>
+      <SafeAdmin state={state} send={send} busy={busy} />
     </section>
   )
 }
@@ -104,7 +108,10 @@ function GoalsOverview({ state, send, busy }: ViewProps) {
 
 function HouseholdPanel({ state }: { state: AppState }) {
   const wallet = state.kids.reduce((total, kid) => total + kid.balance, 0)
-  const waiting = state.completions.length + state.redemptions.length
+  const waiting =
+    state.completions.length +
+    state.redemptions.length +
+    (state.cashOuts?.length ?? 0)
   const rate = state.rates.find((each) => each.active) ?? null
 
   return (
@@ -168,7 +175,10 @@ function HouseholdPanel({ state }: { state: AppState }) {
 
 function WaitingPanel({ state, send, busy }: ViewProps) {
   const kidById = new Map(state.kids.map((kid) => [kid.id, kid] as const))
-  const waiting = state.completions.length + state.redemptions.length
+  const waiting =
+    state.completions.length +
+    state.redemptions.length +
+    (state.cashOuts?.length ?? 0)
 
   return (
     <section className="tile tile-waiting">
@@ -271,6 +281,53 @@ function WaitingPanel({ state, send, busy }: ViewProps) {
                           'POST',
                           { approve: false },
                         )
+                      }
+                    >
+                      Not yet
+                    </button>
+                  </div>
+                </li>
+              )
+            })}
+            {(state.cashOuts ?? []).map((ask) => {
+              const kid = kidById.get(ask.kidId)
+              return (
+                <li className="pending-item is-reward" key={ask.id}>
+                  {kid ? <Avatar kid={kid} size="sm" /> : null}
+                  <div className="pending-what">
+                    <strong>{kid?.name ?? 'Someone'}</strong> asks for{' '}
+                    <em>
+                      {ask.currency}
+                      {ask.amount.toFixed(2)}
+                    </em>{' '}
+                    in money
+                    <span className="tiny muted">
+                      {' '}· {ask.coins} r-coin{ask.coins === 1 ? '' : 's'} at the{' '}
+                      {ask.label} rate ·{' '}
+                      {timeAgo(ask.createdAt)}
+                    </span>
+                  </div>
+                  <Coins value={ask.coins} />
+                  <div className="pending-actions">
+                    <button
+                      className="btn btn-small"
+                      disabled={busy}
+                      onClick={() =>
+                        void send(`/api/app/cash-outs/${ask.id}/decide`, 'POST', {
+                          approve: true,
+                        })
+                      }
+                    >
+                      Give {ask.currency}
+                      {ask.amount.toFixed(2)}
+                    </button>
+                    <button
+                      className="btn btn-small btn-ghost"
+                      disabled={busy}
+                      onClick={() =>
+                        void send(`/api/app/cash-outs/${ask.id}/decide`, 'POST', {
+                          approve: false,
+                        })
                       }
                     >
                       Not yet
@@ -1996,13 +2053,19 @@ export function KidMode({
         </button>
       </header>
 
-      <section className="section kidmode-goal">
-        <div className="tile-head">
-          <h2>Saving up</h2>
-          <StreakChip kid={kid} />
-        </div>
-        <GoalTile state={state} kid={kid} send={send} busy={busy} />
-      </section>
+      <div className="kidmode-top">
+        <section className="section kidmode-goal">
+          <div className="tile-head">
+            <h2>Saving up</h2>
+            <StreakChip kid={kid} />
+          </div>
+          <GoalTile state={state} kid={kid} send={send} busy={busy} />
+        </section>
+
+        <section className="section kidmode-safe">
+          <SafeTile state={state} kid={kid} send={send} busy={busy} />
+        </section>
+      </div>
 
       <section className="section">
         <div className="section-head">
@@ -2205,6 +2268,15 @@ export function KidMode({
           </ul>
         )}
       </section>
+
+      {state.rates.some((each) => each.active) ? (
+        <section className="section">
+          <div className="section-head">
+            <h2>Money</h2>
+          </div>
+          <CashRedeem state={state} kid={kid} send={send} busy={busy} />
+        </section>
+      ) : null}
 
       <section className="section">
         <div className="section-head">

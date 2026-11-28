@@ -8,17 +8,21 @@ import { isLoopback } from './auth'
 import type { Env } from './auth'
 
 /**
- * Passkeys are bound to one origin and one relying-party ID. Both come from the
- * configured APP_ORIGIN, never from a request Host header, so a request that
- * arrives on another hostname cannot redirect verification at itself. A loopback
- * dev server is the only place the request origin is trusted.
+ * Passkeys are bound to one origin and one relying-party ID. When APP_ORIGIN is
+ * set it wins, so a canonical address pins the RP ID even if the app is also
+ * reached on another hostname. Otherwise the request's own origin is used, but
+ * only when it is trusted: a loopback dev server, or any https origin, because a
+ * plain `wrangler deploy` has no APP_ORIGIN at all and the passkey is bound to
+ * whatever address the browser is looking at. A plain http address that is not
+ * loopback cannot use WebAuthn, so it is refused here rather than half-working.
  */
 export type RelyingParty = { origin: string; rpID: string }
 
 export function relyingParty(request: Request, env: Env): RelyingParty | null {
   const configured = env.APP_ORIGIN
-  const local = isLoopback(request) ? new URL(request.url).origin : null
-  const raw = configured || local
+  const served = new URL(request.url)
+  const local = isLoopback(request) ? served.origin : null
+  const raw = configured || local || (served.protocol === 'https:' ? served.origin : null)
   if (!raw) return null
   let url: URL
   try {

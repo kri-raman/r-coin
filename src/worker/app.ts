@@ -78,6 +78,7 @@ import {
   monthStart,
   nextDueAt,
   RECURRENCES,
+  safeValue,
   tzOffsetMinutes,
 } from './db'
 import { allowedFor, canTouchKid, NOT_YOURS } from './policy'
@@ -467,7 +468,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
   const rp = (c: Context<AppContext>) => relyingParty(c.req.raw, c.env)
   const rpProblem = {
     error:
-      'Passkeys need this app to be served over HTTPS from its configured address.',
+      'Passkeys need the app’s https address. Open that address on this device, or keep using your password.',
   }
   const ipGate = (c: Context<AppContext>) =>
     `passkey-ip:${c.req.header('cf-connecting-ip') ?? 'local'}`
@@ -2091,6 +2092,244 @@ export function createApp(authenticate: Authenticate = currentUser) {
       .prepare('DELETE FROM goals WHERE id = ? AND owner_sub = ?')
       .bind(c.req.param('id'), owner)
       .run()
+    return fresh(c)
+  })
+
+  // --------------------------------------------------------------- the safe
+
+  /** A rate between 0 and 10 percent a day, two decimals at most. */
+  const readRate = (value: unknown): number | null => {
+    const rate = typeof value === 'string' ? Number(value) : value
+    if (typeof rate !== 'number' || !Number.isFinite(rate)) return null
+    if (rate < 0 || rate > 10) return null
+    return Math.round(rate * 100) / 100
+  }
+
+  /** Only new deposits take the new rate; coins already in keep their own. */
+  app.patch('/api/app/safe/rate', async (c) => {
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['rate'])) return bad(c, 'Send the daily rate.')
+    const rate = readRate(body.rate)
+    if (rate === null)
+      return bad(c, 'Set the rate between 0 and 10 percent a day, two decimals at most.')
+    const db = c.get('db')
+    const owner = c.get('user').sub
+    await db
+      .prepare(
+        `INSERT INTO settings (owner_sub, seeded_at, timezone, week_start, safe_rate)
+        VALUES (?, ?, 'UTC', 1, ?)
+        ON CONFLICT(owner_sub) DO UPDATE SET safe_rate = excluded.safe_rate`,
+      )
+      .bind(owner, Date.now(), rate)
+      .run()
+    return fresh(c)
+  })
+
+  /** Coins move out of the wallet and into the safe, at today's rate. */
+  app.post('/api/app/safe/deposit', async (c) => {
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['kidId', 'amount']))
+      return bad(c, 'Say how many r-coins to put in the safe.')
+    const kidId = readId(body.kidId)
+    if (!kidId) return bad(c, 'Say whose safe it is.')
+    if (!canTouchKid(c.get('user'), kidId)) return c.json(NOT_YOURS, 403)
+    const amount = readInt(body.amount, 1, MAX_COST)
+    if (amount === null)
+      return bad(c, `Put between 1 and ${MAX_COST} r-coins in the safe.`)
+    const db = c.get('db')
+    const owner = c.get('user').sub
+    if (!(await ownsKid(db, owner, kidId)))
+      return bad(c, 'That kid could not be found.')
+    const balance = await balanceOf(db, owner, kidId)
+    if (balance < amount)
+      return bad(
+        c,
+        `There are only ${balance} r-coins in the wallet to put away.`,
+      )
+    const setting = await db
+      .prepare('SELECT safe_rate FROM settings WHERE owner_sub = ?')
+      .bind(owner)
+      .first<{ safe_rate: number | null }>()
+    const rate = Number(setting?.safe_rate ?? 1)
+    const now = Date.now()
+    await db.batch([
+      db
+        .prepare(
+          `INSERT INTO safe_deposits (id, owner_sub, kid_id, amount, rate, created_at, released_at)
+          VALUES (?, ?, ?, ?, ?, ?, NULL)`,
+        )
+        .bind(crypto.randomUUID(), owner, kidId, amount, rate, now),
+      db
+        .prepare(
+          `INSERT INTO ledger (id, owner_sub, kid_id, amount, kind, reason, created_at)
+          VALUES (?, ?, ?, ?, 'spend', 'Into the safe', ?)`,
+        )
+        .bind(`safe-${crypto.randomUUID()}`, owner, kidId, -amount, now),
+    ])
+    return fresh(c)
+  })
+
+  /**
+   * Opening the safe: vacation, a birthday, a big present. The coins come back
+   * to the wallet with their growth, and the deposits are closed out.
+   */
+  app.post('/api/app/safe/release', async (c) => {
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['kidId', 'label']))
+      return bad(c, 'Say whose safe to open.')
+    const kidId = readId(body.kidId)
+    if (!kidId) return bad(c, 'Say whose safe to open.')
+    const label = readText(body.label, 40) || 'A present'
+    const db = c.get('db')
+    const owner = c.get('user').sub
+    if (!(await ownsKid(db, owner, kidId)))
+      return bad(c, 'That kid could not be found.')
+    const deposits = await db
+      .prepare(
+        `SELECT amount, rate, created_at FROM safe_deposits
+        WHERE owner_sub = ? AND kid_id = ? AND released_at IS NULL`,
+      )
+      .bind(owner, kidId)
+      .all<{ amount: number; rate: number; created_at: number }>()
+    const held = deposits.results ?? []
+    if (!held.length) return bad(c, 'There is nothing in the safe to open.')
+    const now = Date.now()
+    const total = Math.floor(
+      held.reduce(
+        (sum, row) =>
+          sum +
+          safeValue(Number(row.amount), Number(row.rate), Number(row.created_at), now),
+        0,
+      ),
+    )
+    if (total < 1)
+      return bad(c, 'The safe has not grown to a whole r-coin yet.')
+    await db.batch([
+      db
+        .prepare(
+          `UPDATE safe_deposits SET released_at = ?
+          WHERE owner_sub = ? AND kid_id = ? AND released_at IS NULL`,
+        )
+        .bind(now, owner, kidId),
+      db
+        .prepare(
+          `INSERT INTO ledger (id, owner_sub, kid_id, amount, kind, reason, created_at)
+          VALUES (?, ?, ?, ?, 'earn', ?, ?)`,
+        )
+        .bind(
+          `safe-out-${crypto.randomUUID()}`,
+          owner,
+          kidId,
+          total,
+          `Safe: ${label}`,
+          now,
+        ),
+    ])
+    return fresh(c)
+  })
+
+  // ------------------------------------------------------- money at the rate
+
+  /** A kid asks for their r-coins in money, at the parent's current rate. */
+  app.post('/api/app/cash-outs', async (c) => {
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['kidId']))
+      return bad(c, 'Say whose r-coins to turn into money.')
+    const kidId = readId(body.kidId)
+    if (!kidId) return bad(c, 'Say whose r-coins to turn into money.')
+    if (!canTouchKid(c.get('user'), kidId)) return c.json(NOT_YOURS, 403)
+    const db = c.get('db')
+    const owner = c.get('user').sub
+    if (!(await ownsKid(db, owner, kidId)))
+      return bad(c, 'That kid could not be found.')
+    const rate = await db
+      .prepare(
+        `SELECT label, currency, multiplier FROM rates
+        WHERE owner_sub = ? AND active = 1 ORDER BY created_at DESC LIMIT 1`,
+      )
+      .bind(owner)
+      .first<{ label: string; currency: string; multiplier: number }>()
+    if (!rate)
+      return bad(c, 'A grown-up has not set an exchange rate yet.')
+    const balance = await balanceOf(db, owner, kidId)
+    if (balance < 1)
+      return bad(c, 'There are no r-coins to turn into money yet.')
+    const waiting = await db
+      .prepare(
+        `SELECT id FROM cash_outs
+        WHERE owner_sub = ? AND kid_id = ? AND status = 'pending'`,
+      )
+      .bind(owner, kidId)
+      .first()
+    if (waiting) return bad(c, 'That request is already waiting for a grown-up.')
+    await db
+      .prepare(
+        `INSERT INTO cash_outs (id, owner_sub, kid_id, coins, amount, currency, rate, label, status, created_at, decided_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL)`,
+      )
+      .bind(
+        crypto.randomUUID(),
+        owner,
+        kidId,
+        balance,
+        Math.round(balance * Number(rate.multiplier) * 100) / 100,
+        rate.currency,
+        Number(rate.multiplier),
+        rate.label,
+        Date.now(),
+      )
+      .run()
+    return fresh(c)
+  })
+
+  app.post('/api/app/cash-outs/:id/decide', async (c) => {
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['approve']) || typeof body.approve !== 'boolean')
+      return bad(c, 'Give the money or say not yet.')
+    const db = c.get('db')
+    const owner = c.get('user').sub
+    const row = await db
+      .prepare(
+        `SELECT id, kid_id, coins, amount, currency FROM cash_outs
+        WHERE id = ? AND owner_sub = ? AND status = 'pending'`,
+      )
+      .bind(c.req.param('id'), owner)
+      .first<{ id: string; kid_id: string; coins: number; amount: number; currency: string }>()
+    if (!row) return c.json({ error: 'That request is no longer waiting.' }, 404)
+    if (body.approve) {
+      const balance = await balanceOf(db, owner, row.kid_id)
+      if (balance < row.coins)
+        return bad(
+          c,
+          `Not enough r-coins any more — this kid has ${balance} of ${row.coins}.`,
+        )
+    }
+    const now = Date.now()
+    const statements = [
+      db
+        .prepare(
+          `UPDATE cash_outs SET status = ?, decided_at = ?
+          WHERE id = ? AND owner_sub = ? AND status = 'pending'`,
+        )
+        .bind(body.approve ? 'approved' : 'rejected', now, row.id, owner),
+    ]
+    if (body.approve)
+      statements.push(
+        db
+          .prepare(
+            `INSERT OR IGNORE INTO ledger (id, owner_sub, kid_id, amount, kind, reason, created_at)
+            VALUES (?, ?, ?, ?, 'spend', ?, ?)`,
+          )
+          .bind(
+            `cash-${row.id}`,
+            owner,
+            row.kid_id,
+            -row.coins,
+            `Money: ${row.currency}${row.amount.toFixed(2)}`,
+            now,
+          ),
+      )
+    await db.batch(statements)
     return fresh(c)
   })
 

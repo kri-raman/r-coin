@@ -89,6 +89,37 @@ export type Redemption = {
   decidedAt: number | null
 }
 
+/**
+ * One deposit in a kid's safe. Growth is per deposit, at the daily rate that was
+ * in force when the coins went in, so changing the rate never rewrites history.
+ */
+export type SafeDeposit = {
+  id: string
+  kidId: string
+  amount: number
+  /** Percent per day this deposit grows at. */
+  rate: number
+  createdAt: number
+  /** Principal plus growth so far, to one decimal place. */
+  value: number
+}
+
+/** A kid's request to turn r-coins into money at the parent's exchange rate. */
+export type CashOut = {
+  id: string
+  kidId: string
+  /** r-coins that will be spent when the parent hands the money over. */
+  coins: number
+  /** Money owed, rounded to cents. */
+  amount: number
+  currency: string
+  /** The rate the request was made at: currency units per r-coin. */
+  rate: number
+  /** The rate's name, such as "Vacation". */
+  label: string
+  createdAt: number
+}
+
 /** A thing a kid is saving up for, shown as a progress bar on their board. */
 export type Goal = {
   id: string
@@ -129,6 +160,12 @@ export type AppState = {
   completions: Completion[]
   redemptions: Redemption[]
   goals: Goal[]
+  /** Unreleased deposits in the kids' safes. */
+  safe: SafeDeposit[]
+  /** Percent per day new deposits earn; a parent sets it. */
+  safeRate: number
+  /** Requests waiting for a parent to hand over money. */
+  cashOuts: CashOut[]
   ledger: LedgerEntry[]
   runs: ChoreRun[]
   rates: Rate[]

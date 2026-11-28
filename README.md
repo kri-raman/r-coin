@@ -28,6 +28,17 @@ Runs on Cloudflare Workers with a D1 database.
   it, watches it count down in the kid view, and only when it has run can the
   chore be claimed. The start time lives in D1, so a reload or a closed tablet
   does not cheat the clock, and the Worker refuses an early claim.
+- **The safe** — coins a kid puts away stop being spendable and grow at a daily
+  percentage a parent sets ("2% a day"), compounding once per day for as long as
+  they stay in. Each deposit keeps the rate it went in at, so changing the rate
+  never rewrites what is already saved. A grown-up opens the safe for a named
+  occasion (vacation, a birthday) and the coins plus their growth come back to
+  the wallet. Growth is rounded down to whole r-coins when it lands.
+- **Money, not just rewards** — on their board a kid has a **Redeem for money**
+  button. It shows the active exchange rate a parent set ("1 r-coin = $1.20 ·
+  Vacation") and what their wallet is worth at it. Asking sends the whole wallet
+  at that rate to the parent's approvals list; handing it over spends exactly
+  those r-coins and records `Money: $24.00` in the ledger.
 - **Exchange rates** — named rates such as "Everyday" or "Vacation", each a
   number of currency units per r-coin (1.00, 1.20, 0.10…). One is in use at a
   time, and wallets, rewards and the kid view show the cash value at that rate.
@@ -121,11 +132,13 @@ the password always still works, and the kid→parent PIN boundary is untouched.
 
 ### Relying-party ID and HTTPS
 
-A passkey is bound to one origin. This app takes that origin from `APP_ORIGIN`
-(and the relying-party ID from its hostname) — never from a request `Host`
-header — and refuses to run the flow at all when the configured origin is not
-HTTPS. A loopback dev server may use its own origin, which is what makes testing
-on `127.0.0.1` work. Consequences worth knowing:
+A passkey is bound to one origin. When `APP_ORIGIN` is set it is authoritative,
+and the relying-party ID is its hostname. When it is not — a plain
+`wrangler deploy` sets no variables, and neither does the Sites preview — the app
+uses the `https` address the request arrived on, so passkeys work on those
+deployments without extra configuration. A loopback dev server may use its own
+origin, which is what makes testing on `127.0.0.1` work; any other `http`
+address is refused outright rather than half-working. Consequences worth knowing:
 
 - Moving the app to a different hostname invalidates existing passkeys. The
   password still gets the parent in, and they can enrol again.

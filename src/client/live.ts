@@ -34,6 +34,10 @@ export function stateSignature(state: AppState): string {
       .join(','),
     state.completions.map((done) => `${done.id}:${done.status}`).join(','),
     state.redemptions.map((ask) => `${ask.id}:${ask.status}`).join(','),
+    state.cashOuts.map((ask) => `${ask.id}:${ask.amount}`).join(','),
+    (state.safe ?? [])
+      .map((deposit) => `${deposit.id}:${deposit.value}`)
+      .join(','),
     state.ledger.length,
     state.rates
       .map((rate) => `${rate.id}:${rate.active}:${rate.currency}:${rate.multiplier}`)
@@ -75,6 +79,16 @@ function forParent(prev: AppState, next: AppState): Note[] {
       id: `ask-${ask.id}`,
       tone: 'reward',
       text: `${kidName(next, ask.kidId)} asks for ${ask.emoji} ${ask.title} — ${coins(ask.cost)}.`,
+    })
+  }
+
+  const seenCashOuts = new Set((prev.cashOuts ?? []).map((ask) => ask.id))
+  for (const ask of next.cashOuts ?? []) {
+    if (seenCashOuts.has(ask.id)) continue
+    notes.push({
+      id: `cash-${ask.id}`,
+      tone: 'reward',
+      text: `${kidName(next, ask.kidId)} asks for ${ask.currency}${ask.amount.toFixed(2)} — ${coins(ask.coins)} at the ${ask.label} rate.`,
     })
   }
 

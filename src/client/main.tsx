@@ -34,6 +34,9 @@ const normalize = (state: AppState): AppState => ({
   rates: state.rates ?? [],
   timers: state.timers ?? [],
   goals: state.goals ?? [],
+  safe: state.safe ?? [],
+  safeRate: state.safeRate ?? 1,
+  cashOuts: state.cashOuts ?? [],
   timezone: state.timezone ?? 'UTC',
   weekStart: state.weekStart ?? 1,
   photos: Boolean(state.photos),
@@ -209,7 +212,10 @@ function App() {
         setState(next)
         // A parent who wandered to another tab still sees the count.
         if (who?.role === 'parent' && document.visibilityState === 'hidden') {
-          const waiting = next.completions.length + next.redemptions.length
+          const waiting =
+            next.completions.length +
+            next.redemptions.length +
+            (next.cashOuts?.length ?? 0)
           document.title = waiting ? `(${waiting}) ${BASE_TITLE}` : BASE_TITLE
         }
       } catch {

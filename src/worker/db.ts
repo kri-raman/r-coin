@@ -1,10 +1,12 @@
 import type {
   AppState,
+  CashOut,
   Chore,
   ChoreRun,
   ChoreTimer,
   Completion,
   Goal,
+  SafeDeposit,
   Kid,
   LedgerEntry,
   Rate,
@@ -210,6 +212,35 @@ async function ensureColumns(db: D1Database): Promise<void> {
   await addColumn(db, 'goals', 'reward_id', 'TEXT')
 }
 
+/** Version 3: the kids' safe, and requests to turn coins into money. */
+const safeTables = [
+  `CREATE TABLE IF NOT EXISTS safe_deposits (
+    id TEXT PRIMARY KEY,
+    owner_sub TEXT NOT NULL,
+    kid_id TEXT NOT NULL,
+    amount INTEGER NOT NULL,
+    rate REAL NOT NULL,
+    created_at INTEGER NOT NULL,
+    released_at INTEGER
+  )`,
+  `CREATE INDEX IF NOT EXISTS safe_deposits_owner
+    ON safe_deposits(owner_sub, kid_id, released_at, created_at)`,
+  `CREATE TABLE IF NOT EXISTS cash_outs (
+    id TEXT PRIMARY KEY,
+    owner_sub TEXT NOT NULL,
+    kid_id TEXT NOT NULL,
+    coins INTEGER NOT NULL,
+    amount REAL NOT NULL,
+    currency TEXT NOT NULL,
+    rate REAL NOT NULL,
+    label TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    decided_at INTEGER
+  )`,
+  `CREATE INDEX IF NOT EXISTS cash_outs_owner ON cash_outs(owner_sub, status, created_at DESC)`,
+]
+
 /** Version 2: passkey credentials and the challenges they are proved against. */
 const passkeyTables = [
   `CREATE TABLE IF NOT EXISTS passkeys (
@@ -260,6 +291,14 @@ export const MIGRATIONS: {
     name: 'passkeys and webauthn challenges',
     up: async (db) => {
       await db.batch(passkeyTables.map((sql) => db.prepare(sql)))
+    },
+  },
+  {
+    version: 3,
+    name: 'safe deposits and cash outs',
+    up: async (db) => {
+      await addColumn(db, 'settings', 'safe_rate', 'REAL NOT NULL DEFAULT 1')
+      await db.batch(safeTables.map((sql) => db.prepare(sql)))
     },
   },
 ]
@@ -371,6 +410,23 @@ type GoalRow = {
   created_at: number
   done_at: number | null
 }
+type SafeRow = {
+  id: string
+  kid_id: string
+  amount: number
+  rate: number
+  created_at: number
+}
+type CashOutRow = {
+  id: string
+  kid_id: string
+  coins: number
+  amount: number
+  currency: string
+  rate: number
+  label: string
+  created_at: number
+}
 type RateRow = {
   id: string
   label: string
@@ -456,6 +512,45 @@ const mapGoal = (row: GoalRow): Goal => ({
   createdAt: row.created_at,
   doneAt: row.done_at,
 })
+/**
+ * What a deposit is worth now: its principal, compounded once a day at the rate
+ * it was made at. Growth is shown to one decimal so small pots still move.
+ */
+export function safeValue(
+  amount: number,
+  rate: number,
+  createdAt: number,
+  now = Date.now(),
+): number {
+  const days = Math.max(0, (now - createdAt) / DAY)
+  return Math.round(amount * Math.pow(1 + rate / 100, days) * 10) / 10
+}
+
+const mapSafe = (row: SafeRow, now: number): SafeDeposit => ({
+  id: row.id,
+  kidId: row.kid_id,
+  amount: Number(row.amount) || 0,
+  rate: Number(row.rate) || 0,
+  createdAt: Number(row.created_at) || 0,
+  value: safeValue(
+    Number(row.amount) || 0,
+    Number(row.rate) || 0,
+    Number(row.created_at) || 0,
+    now,
+  ),
+})
+
+const mapCashOut = (row: CashOutRow): CashOut => ({
+  id: row.id,
+  kidId: row.kid_id,
+  coins: Number(row.coins) || 0,
+  amount: Number(row.amount) || 0,
+  currency: row.currency,
+  rate: Number(row.rate) || 0,
+  label: row.label,
+  createdAt: Number(row.created_at) || 0,
+})
+
 const mapLedger = (row: LedgerRow): LedgerEntry => ({
   id: row.id,
   kidId: row.kid_id,
@@ -603,11 +698,18 @@ export async function loadState(
 ): Promise<AppState> {
   const now = Date.now()
   const setting = await db
-    .prepare('SELECT timezone, week_start FROM settings WHERE owner_sub = ?')
+    .prepare(
+      'SELECT timezone, week_start, safe_rate FROM settings WHERE owner_sub = ?',
+    )
     .bind(owner)
-    .first<{ timezone: string | null; week_start: number | null }>()
+    .first<{
+      timezone: string | null
+      week_start: number | null
+      safe_rate: number | null
+    }>()
   const timezone = setting?.timezone || 'UTC'
   const weekStart = Number(setting?.week_start ?? 1)
+  const safeRate = Number(setting?.safe_rate ?? 1)
   const offset = tzOffsetMinutes(timezone, now)
   const results = await db.batch([
     db
@@ -702,6 +804,20 @@ export async function loadState(
         GROUP BY kid_id, day ORDER BY day DESC LIMIT 800`,
       )
       .bind(offset * 60, owner, now - 120 * DAY),
+    db
+      .prepare(
+        `SELECT id, kid_id, amount, rate, created_at FROM safe_deposits
+        WHERE owner_sub = ? AND released_at IS NULL
+        ORDER BY created_at ASC, id ASC LIMIT 200`,
+      )
+      .bind(owner),
+    db
+      .prepare(
+        `SELECT id, kid_id, coins, amount, currency, rate, label, created_at
+        FROM cash_outs WHERE owner_sub = ? AND status = 'pending'
+        ORDER BY created_at DESC, id DESC LIMIT 60`,
+      )
+      .bind(owner),
   ])
   const rows = <T,>(index: number): T[] =>
     (results[index]?.results ?? []) as T[]
@@ -743,6 +859,9 @@ export async function loadState(
     completions: rows<CompletionRow>(3).map(mapCompletion),
     redemptions: rows<RedemptionRow>(4).map(mapRedemption),
     goals: rows<GoalRow>(10).map(mapGoal),
+    safe: rows<SafeRow>(12).map((row) => mapSafe(row, now)),
+    safeRate,
+    cashOuts: rows<CashOutRow>(13).map(mapCashOut),
     ledger: rows<LedgerRow>(5).map(mapLedger),
     rates: rows<RateRow>(6).map(mapRate),
     runs,

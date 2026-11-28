@@ -352,6 +352,110 @@ test('a reward can be limited to a number of times a month', async () => {
   expect(((await again.json()) as { error: string }).error).toContain('limited')
 })
 
+/* --------------------------------------------------------------- the safe */
+
+test('the safe holds coins, grows daily, and a grown-up opens it', async () => {
+  const user = 'safe'
+  const kid = await newKid(user, 'Mia')
+  const chore = await newChore(user, kid.id, { coins: 40, recurrence: 'anytime' })
+  await earn(user, kid.id, chore.id)
+
+  expect(
+    (await call('/api/app/safe/rate', user, 'PATCH', { rate: 2 })).status,
+  ).toBe(200)
+  const deposit = await call('/api/app/safe/deposit', user, 'POST', {
+    kidId: kid.id,
+    amount: 30,
+  })
+  expect(deposit.status).toBe(200)
+  let snapshot = await state(user)
+  expect(snapshot.kids[0]!.balance).toBe(10)
+  expect(snapshot.safe).toHaveLength(1)
+  expect(snapshot.safe[0]!.rate).toBe(2)
+
+  // More than the wallet holds is refused rather than going negative.
+  expect(
+    (
+      await call('/api/app/safe/deposit', user, 'POST', {
+        kidId: kid.id,
+        amount: 11,
+      })
+    ).status,
+  ).toBe(400)
+
+  // Age the deposit ten days: 30 r-coins at 2% a day compounds to ~36.6.
+  await env.DB!.prepare(
+    'UPDATE safe_deposits SET created_at = ? WHERE owner_sub = ?',
+  )
+    .bind(Date.now() - 10 * 86_400_000, user)
+    .run()
+  snapshot = await state(user)
+  expect(snapshot.safe[0]!.value).toBeGreaterThan(36.5)
+  expect(snapshot.safe[0]!.value).toBeLessThan(36.7)
+
+  const opened = await call('/api/app/safe/release', user, 'POST', {
+    kidId: kid.id,
+    label: 'Birthday',
+  })
+  expect(opened.status).toBe(200)
+  snapshot = await state(user)
+  expect(snapshot.safe).toHaveLength(0)
+  // The coins come back with their growth, rounded down to whole r-coins.
+  expect(snapshot.kids[0]!.balance).toBe(46)
+  expect(snapshot.ledger.find((entry) => entry.reason === 'Safe: Birthday')?.amount).toBe(36)
+
+  // Nothing left to open a second time.
+  expect(
+    (
+      await call('/api/app/safe/release', user, 'POST', { kidId: kid.id })
+    ).status,
+  ).toBe(400)
+})
+
+test('a kid asks for money at the parent’s current rate', async () => {
+  const user = 'cash-out'
+  const kid = await newKid(user, 'Theo')
+  const chore = await newChore(user, kid.id, { coins: 20, recurrence: 'anytime' })
+  await earn(user, kid.id, chore.id)
+
+  const created = (await (
+    await call('/api/app/rates', user, 'POST', {
+      label: 'Vacation',
+      currency: '$',
+      multiplier: 1.2,
+    })
+  ).json()) as { state: AppState }
+  expect(created.state.rates.find((rate) => rate.active)?.label).toBe('Vacation')
+
+  const ask = await call('/api/app/cash-outs', user, 'POST', { kidId: kid.id })
+  expect(ask.status).toBe(200)
+  const pending = (await state(user)).cashOuts[0]!
+  expect(pending.coins).toBe(20)
+  expect(pending.amount).toBe(24)
+  expect(pending.label).toBe('Vacation')
+
+  // One request at a time per kid.
+  expect(
+    (await call('/api/app/cash-outs', user, 'POST', { kidId: kid.id })).status,
+  ).toBe(400)
+
+  const handed = await call(
+    `/api/app/cash-outs/${pending.id}/decide`,
+    user,
+    'POST',
+    { approve: true },
+  )
+  expect(handed.status).toBe(200)
+  const after = await state(user)
+  expect(after.kids[0]!.balance).toBe(0)
+  expect(after.cashOuts).toHaveLength(0)
+  expect(
+    after.ledger.filter(
+      (entry) => entry.kind === 'spend' && entry.reason.startsWith('Money:'),
+    ),
+  ).toHaveLength(1)
+})
+
 /* ---------------------------------------------------------- photo proof */
 
 test('a claim photo is stored once and readable only by that household', async () => {

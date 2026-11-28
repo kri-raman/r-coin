@@ -406,9 +406,62 @@ test('disabling revokes sessions and passkeys, a reset keeps the keys', async ()
   expect(Number(sessions?.total)).toBe(0)
 })
 
+/* ------------------------------------------------------------ bare deploy */
+
+test('without APP_ORIGIN a passkey follows the https address the app is served on', async () => {
+  const parent = await newParent('bare')
+  // A plain `wrangler deploy` sets no variables at all.
+  const bare: Env = { DB: env.DB!, ASSETS: env.ASSETS }
+  const origin = 'https://r-coin.example.workers.dev'
+  const send = (base: string, path: string, body: unknown, cookie?: string) =>
+    app.request(
+      `${base}${path}`,
+      {
+        method: 'POST',
+        headers: {
+          Origin: base,
+          'Content-Type': 'application/json',
+          ...(cookie ? { Cookie: cookie } : {}),
+        },
+        body: JSON.stringify(body),
+      },
+      bare,
+    )
+
+  const signIn = await send(origin, '/api/auth/login', {
+    login: parent.login,
+    password: parent.password,
+  })
+  expect(signIn.status).toBe(200)
+  const cookie = signIn.headers.get('Set-Cookie')!.split(';')[0]!
+
+  const start = await send(
+    origin,
+    '/api/auth/passkey/register/start',
+    { password: parent.password },
+    cookie,
+  )
+  expect(start.status).toBe(200)
+  const offered = (await start.json()) as {
+    options: { rp: { id: string } }
+  }
+  expect(offered.options.rp.id).toBe('r-coin.example.workers.dev')
+
+  // A plain http address that is not loopback can never run a passkey.
+  const lan = 'http://192.168.1.20:8787'
+  const refused = await send(
+    lan,
+    '/api/auth/passkey/register/start',
+    { password: parent.password },
+    cookie,
+  )
+  expect(refused.status).toBe(503)
+  expect(((await refused.json()) as { error: string }).error).toContain('https')
+})
+
 /* -------------------------------------------------------------- migrations */
 
-test('schema versions are recorded once and the passkey tables exist', async () => {
+test('schema versions are recorded once and their tables exist', async () => {
   const { ensureSchema } = await import('../src/worker/db')
   await ensureSchema(env.DB!)
   await ensureSchema(env.DB!)
@@ -416,7 +469,7 @@ test('schema versions are recorded once and the passkey tables exist', async () 
     'SELECT version FROM migrations ORDER BY version',
   ).all<{ version: number }>()
   expect((versions.results ?? []).map((row) => Number(row.version))).toEqual([
-    1, 2,
+    1, 2, 3,
   ])
   const columns = await env.DB!.prepare('PRAGMA table_info(passkeys)').all<{
     name: string
@@ -425,4 +478,8 @@ test('schema versions are recorded once and the passkey tables exist', async () 
   expect(names).toContain('credential_id')
   expect(names).toContain('public_key')
   expect(names).toContain('counter')
+  const safe = await env.DB!.prepare('PRAGMA table_info(safe_deposits)').all<{
+    name: string
+  }>()
+  expect((safe.results ?? []).map((row) => row.name)).toContain('released_at')
 })
