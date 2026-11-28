@@ -34,6 +34,29 @@ Runs on Cloudflare Workers with a D1 database.
 - **Kid view** — `#kid/<id>` is a full-screen board to hand to a child: their
   balance, their jobs with a big "I did it!" button, the reward shelf, and their
   own coin history.
+- **Saving goals** — each kid can pin one thing they are saving for; the board
+  shows a progress bar against their wallet. A kid picks a reward from the
+  shelf, a parent can type any target.
+- **Streaks and breaks** — the kid board counts days in a row with an approval,
+  and a parent can pause a kid's chores for a week (a holiday should not break
+  the streak or pile up overdue jobs).
+- **Anyone jobs** — a chore with no kid assigned shows up under "Anyone can take
+  these", so siblings can claim it first.
+- **History and CSV** — the parent's History tab filters the ledger by kid, kind
+  and date, exports it as CSV, and can undo a payout. An undo is a compensating
+  `adjust` entry, never an edit of history.
+- **Weekly recap** — the same tab prints a one-page "this week" summary per kid
+  (jobs, earned, spent, wallet) for the fridge or the other parent.
+- **Reward limits** — a reward can be capped per kid per month, so "film night"
+  cannot be claimed five times.
+- **House clock** — the household picks a timezone and the day its week starts.
+  Daily chores return at local midnight and weekly ones on that weekday, instead
+  of a rolling 24 hours from the last approval.
+- **Co-parents** — a parent can invite the other grown-up onto the same board;
+  they get a one-time password and choose their own at first sign-in.
+- **Photo proof** — when a file bucket is bound as `FILES`, a kid can attach a
+  photo (shrunk in the browser before it is sent) to a claim, and the parent sees
+  a link to it in the approvals list. Without the binding the button is hidden.
 
 ## Accounts
 
@@ -85,8 +108,13 @@ fallback never applies on a hosted origin or to incomplete sign-in config.
 
 - `src/client/main.tsx` — the app shell, session handling and tabs.
 - `src/client/views.tsx` — board, reward shelf, kids and the kid view.
+- `src/client/extras.tsx` — goals, streaks, breaks, history/CSV, the weekly
+  recap, the house clock, co-parent invites and photo shrinking.
 - `src/client/ui.tsx` — avatars, r-coin chips, ledger list.
-- `src/client/style.css` — colours, type and spacing.
+- `src/client/style.css` — design tokens (warm ochre accent, Bricolage
+  Grotesque + Source Sans 3) and the bento grid that reflows 12 → 6 → 2 tracks.
+- `src/worker/policy.ts` — who may call each `/api/app/*` route; anything not
+  listed is refused.
 - `src/worker/app.ts` — the private API, validation and authorization
   (`/api/app/rates`, `/api/app/rates/:id/activate`, schedule checks).
 - `src/worker/auth.ts` — Sign in with Freebuff, accounts, and the local
@@ -110,7 +138,9 @@ When publishing is requested, use the Publish button, or Sites tools:
 2. Enable Sign in with Freebuff using `sites_enable_auth`. For local login
    testing, supply the dev server's loopback origin and use only the returned
    development configuration locally. Never invent or reuse a client ID.
-3. Provision Sites database storage as `DB` using `sites_add_storage`.
+3. Provision Sites database storage as `DB` using `sites_add_storage`. Photo
+   proof is optional: bind an R2 bucket as `FILES` (locally and on Cloudflare)
+   and the claim photo button appears; without it nothing breaks.
 4. Build and deploy with `sites_deploy` and `deploy.json`. Sites injects the
    reserved `FREEBUFF_CLIENT_ID`, `FREEBUFF_ISSUER` and `APP_ORIGIN` bindings.
 
@@ -123,7 +153,9 @@ private/no-store responses.
 
 `bun test` runs against a real local D1 database through Miniflare: it covers the
 approval payout, double-approval protection, redemption spending, overdraft
-refusal, two-family isolation, signed-out refusals, origin checks and validation.
+refusal, two-family isolation, signed-out refusals, origin checks and validation,
+plus the house clock, goals and breaks, undo/history/CSV, reward limits, photo
+proof and co-parent invites.
 Test identities are injected into the app factory only; the shipped Worker always
 uses the SDK. Also test the built Worker in workerd with its assets/bindings, and
 after provisioning verify real sign-in, sign-out and two-account isolation in a

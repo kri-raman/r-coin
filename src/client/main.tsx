@@ -9,8 +9,10 @@ import {
   ParentView,
   PinPrompt,
   SetPassword,
+  SetupPanel,
   SignIn,
 } from './views'
+import { HistoryView } from './extras'
 import type { Send } from './views'
 import './style.css'
 
@@ -30,6 +32,22 @@ const normalize = (state: AppState): AppState => ({
   runs: state.runs ?? [],
   rates: state.rates ?? [],
   timers: state.timers ?? [],
+  goals: state.goals ?? [],
+  timezone: state.timezone ?? 'UTC',
+  photos: Boolean(state.photos),
+  kids: (state.kids ?? []).map((kid) => ({
+    ...kid,
+    streak: kid.streak ?? 0,
+    pausedUntil: kid.pausedUntil ?? 0,
+  })),
+  rewards: (state.rewards ?? []).map((reward) => ({
+    ...reward,
+    perMonth: reward.perMonth ?? 0,
+  })),
+  completions: (state.completions ?? []).map((completion) => ({
+    ...completion,
+    photoKey: completion.photoKey ?? null,
+  })),
 })
 
 const post = (url: string, body: unknown = {}) =>
@@ -39,10 +57,12 @@ const post = (url: string, body: unknown = {}) =>
     body: JSON.stringify(body),
   })
 
-type Tab = 'parent' | 'kids'
+type Tab = 'parent' | 'kids' | 'history' | 'setup'
 const TABS: { key: Tab; label: string }[] = [
   { key: 'parent', label: 'Parent' },
   { key: 'kids', label: 'Kids' },
+  { key: 'history', label: 'History' },
+  { key: 'setup', label: 'Setup' },
 ]
 
 const BASE_TITLE = 'r-coin · chores & rewards'
@@ -366,6 +386,7 @@ function App() {
           kid={kid}
           send={send}
           busy={busy}
+          photos={state.photos}
           exitLabel={user.role === 'kid' ? 'Grown-ups' : 'Done'}
           onExit={() => {
             if (user.role === 'kid') setAskingPin(true)
@@ -443,6 +464,12 @@ function App() {
             )}
             {tab === 'kids' && (
               <KidsView state={state} send={send} busy={busy} />
+            )}
+            {tab === 'history' && (
+              <HistoryView state={state} send={send} busy={busy} />
+            )}
+            {tab === 'setup' && (
+              <SetupPanel state={state} send={send} busy={busy} />
             )}
           </>
         )}

@@ -11,6 +11,8 @@ import type { Identity, Resolved } from './accounts'
 export type Env = {
   ASSETS: Fetcher
   DB?: D1Database
+  /** Optional: photo proof sent with a chore claim lives here. */
+  FILES?: R2Bucket
   FREEBUFF_CLIENT_ID?: string
   FREEBUFF_ISSUER?: string
   APP_ORIGIN?: string

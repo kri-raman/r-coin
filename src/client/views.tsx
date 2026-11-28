@@ -25,6 +25,18 @@ import {
   timerOf,
   useNow,
 } from './ui'
+import {
+  BreakButton,
+  CoParentPanel,
+  goalOf,
+  GoalForm,
+  GoalTile,
+  HouseClockTab,
+  LedgerTile,
+  RecentPayouts,
+  shrinkPhoto,
+  StreakChip,
+} from './extras'
 
 export type Send = (
   path: string,
@@ -40,11 +52,45 @@ type ViewProps = { state: AppState; send: Send; busy: boolean }
 
 export function ParentView({ state, send, busy }: ViewProps) {
   return (
-    <>
+    <div className="bento">
       <HouseholdPanel state={state} />
       <WaitingPanel state={state} send={send} busy={busy} />
-      <SetupPanel state={state} send={send} busy={busy} />
-    </>
+      <GoalsOverview state={state} send={send} busy={busy} />
+      <LedgerTile state={state} />
+      <RecentPayouts state={state} send={send} busy={busy} />
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------- goals */
+
+function GoalsOverview({ state, send, busy }: ViewProps) {
+  if (!state.kids.length) return null
+  return (
+    <section className="tile tile-goals">
+      <div className="tile-head">
+        <h2>Saving up</h2>
+        <span className="count">{state.goals.length}</span>
+      </div>
+      <div className="goal-list">
+        {state.kids.map((kid) => (
+          <div className="goal-row" key={kid.id}>
+            <div className="goal-row-head">
+              <Avatar kid={kid} size="sm" />
+              <strong>{kid.name}</strong>
+              <span className="spacer" />
+              <GoalForm
+                kid={kid}
+                goal={goalOf(state, kid.id)}
+                send={send}
+                busy={busy}
+              />
+            </div>
+            <GoalTile state={state} kid={kid} send={send} busy={busy} />
+          </div>
+        ))}
+      </div>
+    </section>
   )
 }
 
@@ -56,8 +102,8 @@ function HouseholdPanel({ state }: { state: AppState }) {
   const rate = state.rates.find((each) => each.active) ?? null
 
   return (
-    <>
-      <section className="hero">
+    <section className="tile tile-hero">
+      <div className="hero">
         <div className="hero-copy">
           <span className="eyebrow">My household</span>
           <h1>
@@ -85,9 +131,9 @@ function HouseholdPanel({ state }: { state: AppState }) {
             <small>jobs on the board</small>
           </div>
         </div>
-      </section>
+      </div>
 
-      <section className="kid-strip" aria-label="Kids">
+      <div className="kid-strip" aria-label="Kids">
         {state.kids.map((kid) => (
           <a className="kid-card" key={kid.id} href={`#kid/${kid.id}`}>
             <Avatar kid={kid} />
@@ -107,9 +153,8 @@ function HouseholdPanel({ state }: { state: AppState }) {
             board.
           </p>
         )}
-      </section>
-
-    </>
+      </div>
+    </section>
   )
 }
 
@@ -120,8 +165,8 @@ function WaitingPanel({ state, send, busy }: ViewProps) {
   const waiting = state.completions.length + state.redemptions.length
 
   return (
-    <section className="section">
-      <div className="section-head">
+    <section className="tile tile-waiting">
+      <div className="tile-head">
         <h2>Waiting for your eyes</h2>
         <span className="count">{waiting}</span>
       </div>
@@ -141,6 +186,16 @@ function WaitingPanel({ state, send, busy }: ViewProps) {
                     <strong>{kid?.name ?? 'Someone'}</strong> finished{' '}
                     <em>{completion.title}</em>
                     <span className="tiny muted"> · {timeAgo(completion.createdAt)}</span>
+                    {completion.photoKey ? (
+                      <a
+                        className="claim-photo-link"
+                        href={`/api/app/photos/${completion.id}`}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        photo
+                      </a>
+                    ) : null}
                   </div>
                   <Coins value={completion.coins} />
                   <div className="pending-actions">
@@ -227,9 +282,9 @@ function WaitingPanel({ state, send, busy }: ViewProps) {
 
 /* ------------------------------------------------------------------- setup */
 
-type SetupTab = 'chores' | 'rewards' | 'exchange' | 'access'
+type SetupTab = 'chores' | 'rewards' | 'exchange' | 'access' | 'house'
 
-function SetupPanel({ state, send, busy }: ViewProps) {
+export function SetupPanel({ state, send, busy }: ViewProps) {
   const [tab, setTab] = useState<SetupTab>('chores')
 
   const tabs: { key: SetupTab; label: string; hint: string }[] = [
@@ -237,13 +292,14 @@ function SetupPanel({ state, send, busy }: ViewProps) {
     { key: 'rewards', label: 'Rewards', hint: 'What r-coins buy' },
     { key: 'exchange', label: 'Exchange', hint: 'What an r-coin is worth' },
     { key: 'access', label: 'Access', hint: 'Logins and PIN' },
+    { key: 'house', label: 'House', hint: 'Clock and grown-ups' },
   ]
 
   return (
     <section className="section setup">
-      <div className="section-head">
-        <h2>Setup panel</h2>
-        <span className="count">House rules</span>
+      <div className="tile-head">
+        <h2>House rules</h2>
+        <span className="count">Everything in one place</span>
       </div>
 
       <div className="tabs" role="tablist" aria-label="Setup">
@@ -269,6 +325,14 @@ function SetupPanel({ state, send, busy }: ViewProps) {
         <RatePanel rates={state.rates} send={send} busy={busy} />
       )}
       {tab === 'access' && <AccessTab state={state} />}
+      {tab === 'house' && (
+        <div className="settings">
+          <h3 className="foot-h">House clock</h3>
+          <HouseClockTab state={state} send={send} busy={busy} />
+          <h3 className="foot-h">Other grown-ups</h3>
+          <CoParentPanel busy={busy} />
+        </div>
+      )}
     </section>
   )
 }
@@ -672,6 +736,11 @@ export function RewardsView({ state, send, busy }: ViewProps) {
               </div>
               <h3>{reward.title}</h3>
               <Cash coins={reward.cost} rate={rate} />
+              {reward.perMonth > 0 ? (
+                <span className="tag">
+                  {reward.perMonth} a month, each kid
+                </span>
+              ) : null}
               {state.kids.length > 0 &&
                 (redeeming === reward.id ? (
                   <div className="redeem-picker">
@@ -757,6 +826,7 @@ function RewardForm({
   const [title, setTitle] = useState(reward?.title ?? '')
   const [emoji, setEmoji] = useState(reward?.emoji ?? '🎁')
   const [cost, setCost] = useState(String(reward?.cost ?? 20))
+  const [perMonth, setPerMonth] = useState(String(reward?.perMonth ?? 0))
   const [saving, setSaving] = useState(false)
 
   async function submit(event: FormEvent) {
@@ -766,7 +836,7 @@ function RewardForm({
     const ok = await send(
       reward ? `/api/app/rewards/${reward.id}` : '/api/app/rewards',
       reward ? 'PATCH' : 'POST',
-      { title, emoji, cost: Number(cost) },
+      { title, emoji, cost: Number(cost), perMonth: Number(perMonth) || 0 },
     )
     setSaving(false)
     if (ok) onClose()
@@ -804,6 +874,17 @@ function RewardForm({
             value={cost}
             onChange={(event) => setCost(event.target.value)}
             required
+          />
+        </label>
+        <label className="field field-coins">
+          <span>A month</span>
+          <input
+            type="number"
+            min={0}
+            max={31}
+            value={perMonth}
+            onChange={(event) => setPerMonth(event.target.value)}
+            aria-label="How many times a month, 0 for no limit"
           />
         </label>
       </div>
@@ -876,6 +957,11 @@ export function KidsView({ state, send, busy }: ViewProps) {
                     Kid view
                   </a>
                 </div>
+                <div className="kid-tags">
+                  <StreakChip kid={kid} />
+                  <BreakButton kid={kid} send={send} busy={busy} />
+                </div>
+                <GoalTile state={state} kid={kid} send={send} busy={busy} />
                 {waiting > 0 && (
                   <p className="tag">{waiting} chore waiting for approval</p>
                 )}
@@ -1780,6 +1866,7 @@ export function KidMode({
   kid,
   send,
   busy,
+  photos = false,
   exitLabel = 'Done',
   onExit,
 }: {
@@ -1787,12 +1874,14 @@ export function KidMode({
   kid: Kid
   send: Send
   busy: boolean
+  photos?: boolean
   exitLabel?: string
   onExit: () => void
 }) {
-  const chores = state.chores.filter(
-    (chore) => chore.kidId === kid.id || chore.kidId === null,
-  )
+  const [photo, setPhoto] = useState<string | null>(null)
+  const chores = state.chores.filter((chore) => chore.kidId === kid.id)
+  // Nobody owns these, so whoever gets there first earns them.
+  const extra = state.chores.filter((chore) => chore.kidId === null)
   const rate = state.rates.find((each) => each.active) ?? null
   const now = useNow(Boolean(state.timers?.length))
   const waiting = new Set(
@@ -1824,6 +1913,14 @@ export function KidMode({
           {exitLabel}
         </button>
       </header>
+
+      <section className="section kidmode-goal">
+        <div className="tile-head">
+          <h2>Saving up</h2>
+          <StreakChip kid={kid} />
+        </div>
+        <GoalTile state={state} kid={kid} send={send} busy={busy} />
+      </section>
 
       <section className="section">
         <div className="section-head">
@@ -1898,16 +1995,39 @@ export function KidMode({
                       {chore.minutes > 0 && (
                         <span className="tag">Timer done ✓</span>
                       )}
+                      {photos ? (
+                        <label className="photo-pick">
+                          <span>Photo (optional)</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            capture="environment"
+                            onChange={async (event) => {
+                              const file = event.target.files?.[0]
+                              setPhoto(file ? await shrinkPhoto(file) : null)
+                            }}
+                          />
+                        </label>
+                      ) : null}
+                      {photo ? (
+                        <img
+                          className="claim-photo"
+                          src={photo}
+                          alt="Your photo, ready to send"
+                        />
+                      ) : null}
                       <button
                         className="btn btn-coin btn-big"
                         disabled={busy}
-                        onClick={() =>
+                        onClick={() => {
                           void send(
                             `/api/app/chores/${chore.id}/complete`,
                             'POST',
-                            { kidId: kid.id },
-                          )
-                        }
+                            photo ? { kidId: kid.id, photo } : { kidId: kid.id },
+                          ).then((ok) => {
+                            if (ok) setPhoto(null)
+                          })
+                        }}
                       >
                         I did it!
                       </button>
@@ -1919,6 +2039,46 @@ export function KidMode({
           </ul>
         )}
       </section>
+
+      {extra.length ? (
+        <section className="section">
+          <div className="section-head">
+            <h2>Anyone can take these</h2>
+            <span className="count">{extra.length}</span>
+          </div>
+          <ul className="grid kidmode-jobs">
+            {extra.map((chore) => {
+              const ready = choreState(chore, state.runs, kid.id)
+              return (
+                <li className="card chore is-extra" key={chore.id}>
+                  <div className="chore-top">
+                    <h3>{chore.title}</h3>
+                    <Coins value={chore.coins} />
+                  </div>
+                  {chore.note && <p className="chore-note">{chore.note}</p>}
+                  {waiting.has(chore.id) ? (
+                    <span className="tag">Waiting for a grown-up ✓</span>
+                  ) : ready.blocked ? (
+                    <span className="tag tag-quiet">{ready.label}</span>
+                  ) : (
+                    <button
+                      className="btn btn-coin btn-big"
+                      disabled={busy}
+                      onClick={() =>
+                        void send(`/api/app/chores/${chore.id}/complete`, 'POST', {
+                          kidId: kid.id,
+                        })
+                      }
+                    >
+                      I did it!
+                    </button>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+        </section>
+      ) : null}
 
       <section className="section">
         <div className="section-head">

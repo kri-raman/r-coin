@@ -17,6 +17,10 @@ type Rule = { method: string; path: string; allow: Allowed }
 export const APP_ROUTES: Rule[] = [
   // ------------------------------------------------------------- parent only
   { method: 'GET', path: '/api/app/access', allow: 'parent' },
+  { method: 'GET', path: '/api/app/history', allow: 'parent' },
+  { method: 'GET', path: '/api/app/history.csv', allow: 'parent' },
+  { method: 'PATCH', path: '/api/app/settings', allow: 'parent' },
+  { method: 'POST', path: '/api/app/parents', allow: 'parent' },
   { method: 'POST', path: '/api/app/pin', allow: 'parent' },
   { method: 'POST', path: '/api/app/kids', allow: 'parent' },
   { method: 'PATCH', path: '/api/app/kids/:id', allow: 'parent' },
@@ -27,10 +31,12 @@ export const APP_ROUTES: Rule[] = [
   { method: 'PATCH', path: '/api/app/chores/:id', allow: 'parent' },
   { method: 'DELETE', path: '/api/app/chores/:id', allow: 'parent' },
   { method: 'POST', path: '/api/app/completions/:id/decide', allow: 'parent' },
+  { method: 'POST', path: '/api/app/completions/:id/undo', allow: 'parent' },
   { method: 'POST', path: '/api/app/rewards', allow: 'parent' },
   { method: 'PATCH', path: '/api/app/rewards/:id', allow: 'parent' },
   { method: 'DELETE', path: '/api/app/rewards/:id', allow: 'parent' },
   { method: 'POST', path: '/api/app/redemptions/:id/decide', allow: 'parent' },
+  { method: 'POST', path: '/api/app/redemptions/:id/undo', allow: 'parent' },
   { method: 'POST', path: '/api/app/rates', allow: 'parent' },
   { method: 'PATCH', path: '/api/app/rates/:id', allow: 'parent' },
   { method: 'POST', path: '/api/app/rates/:id/activate', allow: 'parent' },
@@ -38,6 +44,9 @@ export const APP_ROUTES: Rule[] = [
 
   // --------------------------------------------------- a kid (their own rows)
   { method: 'GET', path: '/api/app/state', allow: 'household' },
+  { method: 'GET', path: '/api/app/photos/:id', allow: 'household' },
+  { method: 'POST', path: '/api/app/goals', allow: 'household' },
+  { method: 'DELETE', path: '/api/app/goals/:id', allow: 'household' },
   { method: 'POST', path: '/api/app/chores/:id/complete', allow: 'household' },
   { method: 'POST', path: '/api/app/chores/:id/timer', allow: 'household' },
   { method: 'POST', path: '/api/app/rewards/:id/redeem', allow: 'household' },

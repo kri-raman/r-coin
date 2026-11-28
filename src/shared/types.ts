@@ -15,6 +15,10 @@ export type Kid = {
   name: string
   color: string
   balance: number
+  /** Days in a row with at least one approved chore, counted in house time. */
+  streak: number
+  /** Chores rest until this time; 0 means nothing is paused. */
+  pausedUntil: number
   createdAt: number
 }
 
@@ -57,6 +61,8 @@ export type Completion = {
   title: string
   coins: number
   status: Status
+  /** Set when the kid sent a photo with the claim. */
+  photoKey: string | null
   createdAt: number
   decidedAt: number | null
 }
@@ -66,6 +72,8 @@ export type Reward = {
   title: string
   emoji: string
   cost: number
+  /** How many times one kid may claim it in a month; 0 means no limit. */
+  perMonth: number
   createdAt: number
 }
 
@@ -81,11 +89,22 @@ export type Redemption = {
   decidedAt: number | null
 }
 
+/** A thing a kid is saving up for, shown as a progress bar on their board. */
+export type Goal = {
+  id: string
+  kidId: string
+  title: string
+  target: number
+  createdAt: number
+  doneAt: number | null
+}
+
 export type LedgerEntry = {
   id: string
   kidId: string
   amount: number
-  kind: 'earn' | 'spend'
+  /** `adjust` entries reverse an approval that was given by mistake. */
+  kind: 'earn' | 'spend' | 'adjust'
   reason: string
   createdAt: number
 }
@@ -107,10 +126,15 @@ export type AppState = {
   rewards: Reward[]
   completions: Completion[]
   redemptions: Redemption[]
+  goals: Goal[]
   ledger: LedgerEntry[]
   runs: ChoreRun[]
   rates: Rate[]
   timers: ChoreTimer[]
+  /** IANA name the household's days and weeks are counted in. */
+  timezone: string
+  /** Whether this worker can store the photos kids send with a claim. */
+  photos: boolean
 }
 
 /** An app admin (from environment variables), a parent, or a kid. */
@@ -136,10 +160,22 @@ export type Session = {
   database: boolean
   /** Whether the app admin credentials are configured in the environment. */
   adminConfigured: boolean
+  /** Whether photo proof can be stored on this worker. */
+  photos: boolean
 }
 
 /** A kid's login handle, as shown to their parent. */
 export type KidLogin = { kidId: string; login: string }
+
+/** One grown-up of this household, for the co-parent invite list. */
+export type ParentSummary = {
+  id: string
+  name: string
+  login: string
+  mustReset: boolean
+  disabled: boolean
+  lastLoginAt: number | null
+}
 
 /** One invited parent, as the app admin sees them. */
 export type HouseholdSummary = {
@@ -147,12 +183,5 @@ export type HouseholdSummary = {
   name: string
   createdAt: number
   kids: number
-  parents: {
-    id: string
-    name: string
-    login: string
-    mustReset: boolean
-    disabled: boolean
-    lastLoginAt: number | null
-  }[]
+  parents: ParentSummary[]
 }

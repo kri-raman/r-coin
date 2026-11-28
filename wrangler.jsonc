@@ -21,4 +21,9 @@
   "d1_databases": [
     { "binding": "DB", "database_name": "r-coin", "database_id": "d8ade6d3-e1dc-4b88-ab95-2428217e3ec5" }
   ]
+  // Optional photo proof for chore claims. Create the bucket first, then
+  // uncomment: `wrangler r2 bucket create r-coin-photos`.
+  // "r2_buckets": [
+  //   { "binding": "FILES", "bucket_name": "r-coin-photos" }
+  // ]
 }

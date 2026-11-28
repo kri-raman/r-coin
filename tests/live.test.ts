@@ -13,6 +13,8 @@ const kid: Kid = {
   name: 'Krono',
   color: '#5b62c9',
   balance: 10,
+  streak: 0,
+  pausedUntil: 0,
   createdAt: 1,
 }
 
@@ -22,10 +24,13 @@ const empty = (): AppState => ({
   rewards: [],
   completions: [],
   redemptions: [],
+  goals: [],
   ledger: [],
   runs: [],
   rates: [],
   timers: [],
+  timezone: 'UTC',
+  photos: false,
 })
 
 const completion = (status: Completion['status']): Completion => ({
@@ -35,6 +40,7 @@ const completion = (status: Completion['status']): Completion => ({
   title: 'Make your bed',
   coins: 5,
   status,
+  photoKey: null,
   createdAt: 2,
   decidedAt: null,
 })
@@ -44,6 +50,7 @@ const reward: Reward = {
   title: 'Ice cream',
   emoji: '🍦',
   cost: 20,
+  perMonth: 0,
   createdAt: 3,
 }
 

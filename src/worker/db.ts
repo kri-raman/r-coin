@@ -4,6 +4,7 @@ import type {
   ChoreRun,
   ChoreTimer,
   Completion,
+  Goal,
   Kid,
   LedgerEntry,
   Rate,
@@ -23,6 +24,7 @@ export const RECURRENCES: Recurrence[] = [
   'annually',
 ]
 
+const MINUTE = 60_000
 const DAY = 86_400_000
 
 const schema = [
@@ -31,6 +33,7 @@ const schema = [
     owner_sub TEXT NOT NULL,
     name TEXT NOT NULL,
     color TEXT NOT NULL,
+    paused_until INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS kids_owner ON kids(owner_sub, created_at)`,
@@ -55,16 +58,19 @@ const schema = [
     title TEXT NOT NULL,
     coins INTEGER NOT NULL,
     status TEXT NOT NULL,
+    photo_key TEXT,
     created_at INTEGER NOT NULL,
     decided_at INTEGER
   )`,
   `CREATE INDEX IF NOT EXISTS completions_owner ON completions(owner_sub, status, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS completions_kid ON completions(owner_sub, kid_id, decided_at DESC)`,
   `CREATE TABLE IF NOT EXISTS rewards (
     id TEXT PRIMARY KEY,
     owner_sub TEXT NOT NULL,
     title TEXT NOT NULL,
     emoji TEXT NOT NULL DEFAULT '',
     cost INTEGER NOT NULL,
+    per_month INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS rewards_owner ON rewards(owner_sub, cost)`,
@@ -81,6 +87,7 @@ const schema = [
     decided_at INTEGER
   )`,
   `CREATE INDEX IF NOT EXISTS redemptions_owner ON redemptions(owner_sub, status, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS redemptions_reward ON redemptions(owner_sub, reward_id, kid_id, created_at DESC)`,
   `CREATE TABLE IF NOT EXISTS ledger (
     id TEXT PRIMARY KEY,
     owner_sub TEXT NOT NULL,
@@ -92,6 +99,16 @@ const schema = [
   )`,
   `CREATE INDEX IF NOT EXISTS ledger_owner ON ledger(owner_sub, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS ledger_kid ON ledger(owner_sub, kid_id, created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS goals (
+    id TEXT PRIMARY KEY,
+    owner_sub TEXT NOT NULL,
+    kid_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    target INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    done_at INTEGER
+  )`,
+  `CREATE INDEX IF NOT EXISTS goals_owner ON goals(owner_sub, kid_id, created_at DESC)`,
   `CREATE TABLE IF NOT EXISTS rates (
     id TEXT PRIMARY KEY,
     owner_sub TEXT NOT NULL,
@@ -110,9 +127,12 @@ const schema = [
     minutes INTEGER NOT NULL,
     PRIMARY KEY (owner_sub, chore_id, kid_id)
   )`,
+  // The house clock: which day a chore resets on, and when the week starts.
   `CREATE TABLE IF NOT EXISTS settings (
     owner_sub TEXT PRIMARY KEY,
-    seeded_at INTEGER NOT NULL
+    seeded_at INTEGER NOT NULL,
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    week_start INTEGER NOT NULL DEFAULT 1
   )`,
   // A household is the data owner every board table above is keyed by.
   `CREATE TABLE IF NOT EXISTS households (
@@ -159,23 +179,28 @@ const schema = [
 const ready = new WeakMap<D1Database, Promise<void>>()
 
 /** Columns added after the first release; created on demand for old rows. */
-async function ensureColumns(db: D1Database): Promise<void> {
-  const info = await db.prepare('PRAGMA table_info(chores)').all()
+async function addColumn(
+  db: D1Database,
+  table: string,
+  column: string,
+  ddl: string,
+): Promise<void> {
+  const info = await db.prepare(`PRAGMA table_info(${table})`).all()
   const columns = ((info.results ?? []) as { name: string }[]).map(
     (row) => row.name,
   )
-  if (!columns.includes('recurrence'))
-    await db
-      .prepare(
-        `ALTER TABLE chores ADD COLUMN recurrence TEXT NOT NULL DEFAULT 'anytime'`,
-      )
-      .run()
-  if (!columns.includes('minutes'))
-    await db
-      .prepare(
-        `ALTER TABLE chores ADD COLUMN minutes INTEGER NOT NULL DEFAULT 0`,
-      )
-      .run()
+  if (!columns.includes(column))
+    await db.prepare(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`).run()
+}
+
+async function ensureColumns(db: D1Database): Promise<void> {
+  await addColumn(db, 'chores', 'recurrence', "TEXT NOT NULL DEFAULT 'anytime'")
+  await addColumn(db, 'chores', 'minutes', 'INTEGER NOT NULL DEFAULT 0')
+  await addColumn(db, 'kids', 'paused_until', 'INTEGER NOT NULL DEFAULT 0')
+  await addColumn(db, 'rewards', 'per_month', 'INTEGER NOT NULL DEFAULT 0')
+  await addColumn(db, 'completions', 'photo_key', 'TEXT')
+  await addColumn(db, 'settings', 'timezone', "TEXT NOT NULL DEFAULT 'UTC'")
+  await addColumn(db, 'settings', 'week_start', 'INTEGER NOT NULL DEFAULT 1')
 }
 
 export function ensureSchema(db: D1Database): Promise<void> {
@@ -198,6 +223,7 @@ type KidRow = {
   name: string
   color: string
   balance: number
+  paused_until: number
   created_at: number
 }
 type ChoreRow = {
@@ -215,6 +241,7 @@ type RewardRow = {
   title: string
   emoji: string
   cost: number
+  per_month: number
   created_at: number
 }
 type CompletionRow = {
@@ -224,6 +251,7 @@ type CompletionRow = {
   title: string
   coins: number
   status: string
+  photo_key: string | null
   created_at: number
   decided_at: number | null
 }
@@ -246,6 +274,14 @@ type LedgerRow = {
   reason: string
   created_at: number
 }
+type GoalRow = {
+  id: string
+  kid_id: string
+  title: string
+  target: number
+  created_at: number
+  done_at: number | null
+}
 type RateRow = {
   id: string
   label: string
@@ -265,6 +301,7 @@ type TimerRow = {
   started_at: number
   minutes: number
 }
+type StreakRow = { kid_id: string; day: string }
 
 const asStatus = (value: string): Status =>
   value === 'approved' || value === 'rejected' ? value : 'pending'
@@ -272,11 +309,13 @@ const asStatus = (value: string): Status =>
 const asRecurrence = (value: string): Recurrence =>
   RECURRENCES.includes(value as Recurrence) ? (value as Recurrence) : 'anytime'
 
-const mapKid = (row: KidRow): Kid => ({
+const mapKid = (row: KidRow, streak: number): Kid => ({
   id: row.id,
   name: row.name,
   color: row.color,
   balance: Number(row.balance) || 0,
+  streak,
+  pausedUntil: Number(row.paused_until) || 0,
   createdAt: row.created_at,
 })
 const mapChore = (row: ChoreRow): Chore => ({
@@ -294,6 +333,7 @@ const mapReward = (row: RewardRow): Reward => ({
   title: row.title,
   emoji: row.emoji,
   cost: row.cost,
+  perMonth: Number(row.per_month) || 0,
   createdAt: row.created_at,
 })
 const mapCompletion = (row: CompletionRow): Completion => ({
@@ -303,6 +343,7 @@ const mapCompletion = (row: CompletionRow): Completion => ({
   title: row.title,
   coins: row.coins,
   status: asStatus(row.status),
+  photoKey: row.photo_key ?? null,
   createdAt: row.created_at,
   decidedAt: row.decided_at,
 })
@@ -317,11 +358,20 @@ const mapRedemption = (row: RedemptionRow): Redemption => ({
   createdAt: row.created_at,
   decidedAt: row.decided_at,
 })
+const mapGoal = (row: GoalRow): Goal => ({
+  id: row.id,
+  kidId: row.kid_id,
+  title: row.title,
+  target: Number(row.target) || 0,
+  createdAt: row.created_at,
+  doneAt: row.done_at,
+})
 const mapLedger = (row: LedgerRow): LedgerEntry => ({
   id: row.id,
   kidId: row.kid_id,
   amount: row.amount,
-  kind: row.kind === 'spend' ? 'spend' : 'earn',
+  kind:
+    row.kind === 'spend' ? 'spend' : row.kind === 'adjust' ? 'adjust' : 'earn',
   reason: row.reason,
   createdAt: row.created_at,
 })
@@ -340,45 +390,116 @@ const mapRate = (row: RateRow): Rate => ({
   createdAt: row.created_at,
 })
 
-function addMonths(from: number, months: number): number {
-  const date = new Date(from)
-  const target = new Date(
-    Date.UTC(
-      date.getUTCFullYear(),
-      date.getUTCMonth() + months,
-      1,
-      date.getUTCHours(),
-      date.getUTCMinutes(),
-      date.getUTCSeconds(),
-      date.getUTCMilliseconds(),
-    ),
-  )
-  const lastDay = new Date(
-    Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0),
-  ).getUTCDate()
-  target.setUTCDate(Math.min(date.getUTCDate(), lastDay))
-  return target.getTime()
+/**
+ * How far the house clock is from UTC at a given moment, in minutes. DST means
+ * this is read for the moment being converted, not once per board.
+ */
+export function tzOffsetMinutes(timeZone: string, at: number): number {
+  if (!timeZone || timeZone === 'UTC') return 0
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      hour12: false,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    }).formatToParts(new Date(at))
+    const pick = (type: string) =>
+      Number(parts.find((part) => part.type === type)?.value)
+    const asUtc = Date.UTC(
+      pick('year'),
+      pick('month') - 1,
+      pick('day'),
+      pick('hour') % 24,
+      pick('minute'),
+      pick('second'),
+    )
+    if (!Number.isFinite(asUtc)) return 0
+    return Math.round((asUtc - Math.floor(at / 1000) * 1000) / MINUTE)
+  } catch {
+    return 0
+  }
 }
 
-/** When an approved chore becomes available again. */
+/** The calendar date (YYYY-MM-DD) this moment falls on in the house clock. */
+export function localDay(at: number, offsetMinutes = 0): string {
+  return new Date(at + offsetMinutes * MINUTE).toISOString().slice(0, 10)
+}
+
+/** Midnight starting the house's month, as a timestamp. */
+export function monthStart(at: number, offsetMinutes = 0): number {
+  const local = new Date(at + offsetMinutes * MINUTE)
+  return (
+    Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), 1) -
+    offsetMinutes * MINUTE
+  )
+}
+
+/**
+ * When an approved chore becomes available again.
+ *
+ * Days and weeks are the house's calendar, not a rolling 24 hours: a chore
+ * approved at 9pm on Monday is back on Tuesday morning, and a weekly chore
+ * returns on the week's first day. An empty `lastAt` means nothing is set yet.
+ */
 export function nextDueAt(
   lastAt: number,
   recurrence: Recurrence,
+  options: { offsetMinutes?: number; weekStart?: number } = {},
 ): number | null {
+  if (!lastAt) return null
+  const offset = (options.offsetMinutes ?? 0) * MINUTE
+  const weekStart = options.weekStart ?? 1
+  if (recurrence === 'anytime' || recurrence === 'once') return null
+  const local = lastAt + offset
+  // Midnight after the approval, in house-local milliseconds.
+  const midnight = Math.floor(local / DAY) * DAY + DAY
   switch (recurrence) {
     case 'daily':
-      return lastAt + DAY
-    case 'weekly':
-      return lastAt + 7 * DAY
-    case 'monthly':
-      return addMonths(lastAt, 1)
-    case 'quarterly':
-      return addMonths(lastAt, 3)
-    case 'annually':
-      return addMonths(lastAt, 12)
+      return midnight - offset
+    case 'weekly': {
+      let at = midnight
+      while (new Date(at).getUTCDay() !== weekStart) at += DAY
+      return at - offset
+    }
+    case 'monthly': {
+      const date = new Date(local)
+      return (
+        Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1) -
+        offset
+      )
+    }
+    case 'quarterly': {
+      const date = new Date(local)
+      const quarter = Math.floor(date.getUTCMonth() / 3) * 3
+      return Date.UTC(date.getUTCFullYear(), quarter + 3, 1) - offset
+    }
+    case 'annually': {
+      const date = new Date(local)
+      return Date.UTC(date.getUTCFullYear() + 1, 0, 1) - offset
+    }
     default:
       return null
   }
+}
+
+/** Consecutive house-days with an approval, ending today or yesterday. */
+function streakOf(days: Set<string> | undefined, now: number, offset: number): number {
+  if (!days || !days.size) return 0
+  const today = localDay(now, offset)
+  const yesterday = localDay(now - DAY, offset)
+  const anchor = days.has(today) ? today : days.has(yesterday) ? yesterday : ''
+  if (!anchor) return 0
+  let cursor = Date.parse(`${anchor}T00:00:00Z`)
+  let count = 0
+  while (days.has(localDay(cursor, 0))) {
+    count += 1
+    cursor -= DAY
+  }
+  return count
 }
 
 /**
@@ -388,12 +509,20 @@ export function nextDueAt(
 export async function loadState(
   db: D1Database,
   owner: string,
+  options: { photos?: boolean } = {},
 ): Promise<AppState> {
   const now = Date.now()
+  const setting = await db
+    .prepare('SELECT timezone, week_start FROM settings WHERE owner_sub = ?')
+    .bind(owner)
+    .first<{ timezone: string | null; week_start: number | null }>()
+  const timezone = setting?.timezone || 'UTC'
+  const weekStart = Number(setting?.week_start ?? 1)
+  const offset = tzOffsetMinutes(timezone, now)
   const results = await db.batch([
     db
       .prepare(
-        `SELECT k.id, k.name, k.color, k.created_at,
+        `SELECT k.id, k.name, k.color, k.paused_until, k.created_at,
           COALESCE((SELECT SUM(l.amount) FROM ledger l
             WHERE l.owner_sub = k.owner_sub AND l.kid_id = k.id), 0) AS balance
         FROM kids k WHERE k.owner_sub = ?
@@ -409,13 +538,13 @@ export async function loadState(
       .bind(owner),
     db
       .prepare(
-        `SELECT id, title, emoji, cost, created_at FROM rewards
+        `SELECT id, title, emoji, cost, per_month, created_at FROM rewards
         WHERE owner_sub = ? ORDER BY cost ASC, created_at ASC LIMIT 200`,
       )
       .bind(owner),
     db
       .prepare(
-        `SELECT id, chore_id, kid_id, title, coins, status, created_at, decided_at
+        `SELECT id, chore_id, kid_id, title, coins, status, photo_key, created_at, decided_at
         FROM completions WHERE owner_sub = ? AND status = 'pending'
         ORDER BY created_at DESC, id DESC LIMIT 60`,
       )
@@ -466,6 +595,23 @@ export async function loadState(
         WHERE owner_sub = ? ORDER BY started_at DESC LIMIT 200`,
       )
       .bind(owner),
+    db
+      .prepare(
+        `SELECT id, kid_id, title, target, created_at, done_at FROM goals
+        WHERE owner_sub = ? ORDER BY created_at DESC LIMIT 24`,
+      )
+      .bind(owner),
+    // One row per kid per house-day they earned something, recent enough to
+    // count a streak.
+    db
+      .prepare(
+        `SELECT kid_id, date((decided_at / 1000) + ?, 'unixepoch') AS day
+        FROM completions
+        WHERE owner_sub = ? AND status = 'approved' AND decided_at IS NOT NULL
+          AND decided_at > ?
+        GROUP BY kid_id, day ORDER BY day DESC LIMIT 800`,
+      )
+      .bind(offset * 60, owner, now - 120 * DAY),
   ])
   const rows = <T,>(index: number): T[] =>
     (results[index]?.results ?? []) as T[]
@@ -481,22 +627,38 @@ export async function loadState(
           choreId: row.chore_id,
           kidId: row.kid_id,
           lastAt: Number(row.last_at) || 0,
-          nextAt: once ? null : nextDueAt(Number(row.last_at) || 0, chore.recurrence),
+          nextAt: once
+            ? null
+            : nextDueAt(Number(row.last_at) || 0, chore.recurrence, {
+                offsetMinutes: offset,
+                weekStart,
+              }),
           done: once,
         },
       ]
     },
   )
+  const earnedDays = new Map<string, Set<string>>()
+  for (const row of rows<StreakRow>(11)) {
+    const set = earnedDays.get(row.kid_id) ?? new Set<string>()
+    set.add(row.day)
+    earnedDays.set(row.kid_id, set)
+  }
   return {
-    kids: rows<KidRow>(0).map(mapKid),
+    kids: rows<KidRow>(0).map((row) =>
+      mapKid(row, streakOf(earnedDays.get(row.id), now, offset)),
+    ),
     chores,
     rewards: rows<RewardRow>(2).map(mapReward),
     completions: rows<CompletionRow>(3).map(mapCompletion),
     redemptions: rows<RedemptionRow>(4).map(mapRedemption),
+    goals: rows<GoalRow>(10).map(mapGoal),
     ledger: rows<LedgerRow>(5).map(mapLedger),
     rates: rows<RateRow>(6).map(mapRate),
     runs,
     timers: rows<TimerRow>(9).map(mapTimer),
+    timezone,
+    photos: Boolean(options.photos),
   }
 }
 
@@ -526,6 +688,7 @@ const STARTER_CHORES: {
   { title: 'Deep clean the play room', note: '', coins: 50, recurrence: 'quarterly' },
   { title: 'Spring clean your wardrobe', note: 'Outgrow, repair, keep', coins: 120, recurrence: 'annually' },
   { title: 'Help wash the windows', note: 'A one-off job', coins: 15, recurrence: 'once' },
+  { title: 'Sweep the porch', note: 'Anyone can take this one', coins: 8, recurrence: 'once' },
 ]
 
 /**

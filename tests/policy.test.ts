@@ -9,6 +9,10 @@ test('parent-only routes refuse a kid, household routes allow one', () => {
 
   expect(allowedFor('GET', '/api/app/state')).toBe('household')
   expect(allowedFor('POST', '/api/app/chores/abc-123/complete')).toBe('household')
+  expect(allowedFor('POST', '/api/app/goals')).toBe('household')
+  expect(allowedFor('GET', '/api/app/photos/abc-123')).toBe('household')
+  expect(allowedFor('GET', '/api/app/history.csv')).toBe('parent')
+  expect(allowedFor('POST', '/api/app/completions/abc-123/undo')).toBe('parent')
   expect(allowedFor('POST', '/api/app/chores/abc-123/timer')).toBe('household')
   expect(allowedFor('POST', '/api/app/rewards/abc-123/redeem')).toBe('household')
 })
@@ -36,7 +40,7 @@ test('every household route in the worker is declared in the policy table', asyn
     ...source.matchAll(/app\.(get|post|patch|delete)\('(\/api\/app[^']*)'/g),
   ].map((match) => `${match[1]!.toUpperCase()} ${match[2]!}`)
 
-  expect(routes.length).toBe(23)
+  expect(routes.length).toBe(32)
   const missing = routes.filter((route) => !declared.has(route))
   expect(missing).toEqual([])
   // And the table never promises a route that does not exist.

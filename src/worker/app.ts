@@ -46,8 +46,10 @@ import {
   bootstrap,
   ensureSchema,
   loadState,
+  monthStart,
   nextDueAt,
   RECURRENCES,
+  tzOffsetMinutes,
 } from './db'
 import { allowedFor, canTouchKid, NOT_YOURS } from './policy'
 import type { HouseholdSummary, Recurrence } from '../shared/types'
@@ -72,6 +74,9 @@ const MAX_COINS = 500
 const MAX_COST = 5000
 const MAX_RATES = 20
 const MAX_MINUTES = 240
+const MAX_GROWN_UPS = 4
+/** A claim photo, already shrunk by the browser before it is sent. */
+const MAX_PHOTO_BYTES = 700_000
 
 type Body = Record<string, unknown>
 
@@ -143,6 +148,36 @@ function readOptionalKidId(body: Body, key: string): string | null | undefined {
 function onlyKeys(body: Body, keys: string[]): boolean {
   return Object.keys(body).every((key) => keys.includes(key))
 }
+/** A data URL the browser already resized; anything else is refused. */
+function readPhoto(
+  value: unknown,
+): { bytes: Uint8Array; type: string } | null {
+  if (typeof value !== 'string') return null
+  const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(
+    value,
+  )
+  if (!match) return null
+  try {
+    const binary = atob(match[2]!)
+    if (!binary.length || binary.length > MAX_PHOTO_BYTES) return null
+    const bytes = new Uint8Array(binary.length)
+    for (let index = 0; index < binary.length; index += 1)
+      bytes[index] = binary.charCodeAt(index)
+    return { bytes, type: match[1]! }
+  } catch {
+    return null
+  }
+}
+function csvCell(value: string): string {
+  return /[",\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value
+}
+
+function readLimit(value: unknown): number | null | undefined {
+  if (value === undefined) return undefined
+  if (value === null) return 0
+  const limit = readInt(value, 0, 31)
+  return limit === null ? null : limit
+}
 
 /** Tests inject identities; production resolves a session or a sign-in. */
 export function createApp(authenticate: Authenticate = currentUser) {
@@ -174,13 +209,18 @@ export function createApp(authenticate: Authenticate = currentUser) {
     c.header('Cache-Control', 'private, no-store')
     await next()
   })
+  // Only a photo claim may post more than a form's worth of text.
+  const tooBig = (c: Context<AppContext>) =>
+    c.json({ error: 'Request is too large.' }, 413)
   app.use(
-    '/api/*',
-    bodyLimit({
-      maxSize: 16 * 1024,
-      onError: (c) => c.json({ error: 'Request is too large.' }, 413),
-    }),
+    '/api/app/chores/:id/complete',
+    bodyLimit({ maxSize: MAX_PHOTO_BYTES + 200_000, onError: tooBig }),
   )
+  app.use('/api/*', async (c, next) => {
+    if (/^\/api\/app\/chores\/[^/]+\/complete$/.test(c.req.path))
+      return next()
+    return bodyLimit({ maxSize: 16 * 1024, onError: tooBig })(c, next)
+  })
   app.get('/api/session', async (c) =>
     c.json({
       user: await who(c),
@@ -191,6 +231,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
           : 'accounts',
       database: Boolean(c.env.DB),
       adminConfigured: adminConfigured(c.env),
+      photos: Boolean(c.env.FILES),
     }),
   )
 
@@ -691,7 +732,9 @@ export function createApp(authenticate: Authenticate = currentUser) {
   /** Every mutation answers with the whole family state. */
   const fresh = async (c: Context<AppContext>) =>
     c.json({
-      state: await loadState(c.get('db'), c.get('user').sub),
+      state: await loadState(c.get('db'), c.get('user').sub, {
+        photos: Boolean(c.env.FILES),
+      }),
     })
 
   const ownsKid = async (
@@ -745,8 +788,8 @@ export function createApp(authenticate: Authenticate = currentUser) {
 
   app.patch('/api/app/kids/:id', async (c) => {
     const body = readBody(await c.req.json().catch(() => null))
-    if (!body || !onlyKeys(body, ['name', 'color']))
-      return bad(c, 'Only a name and colour can be changed.')
+    if (!body || !onlyKeys(body, ['name', 'color', 'pausedUntil']))
+      return bad(c, 'Only a name, colour and break can be changed.')
     const name = body.name === undefined ? undefined : readText(body.name, 40)
     if (name === null) return bad(c, 'A kid name needs 1 to 40 characters.')
     const color =
@@ -756,15 +799,36 @@ export function createApp(authenticate: Authenticate = currentUser) {
           ? body.color
           : null
     if (color === null) return bad(c, 'Pick one of the kid colours.')
-    if (name === undefined && color === undefined)
+    // A break is a timestamp the house clock reads; null ends it now.
+    const pausedUntil =
+      body.pausedUntil === undefined
+        ? undefined
+        : body.pausedUntil === null
+          ? 0
+          : typeof body.pausedUntil === 'number' &&
+              Number.isFinite(body.pausedUntil) &&
+              body.pausedUntil > 0 &&
+              body.pausedUntil <= Date.now() + 90 * 86_400_000
+            ? Math.floor(body.pausedUntil)
+            : null
+    if (pausedUntil === null)
+      return bad(c, 'Pick a break that ends within 90 days.')
+    if (name === undefined && color === undefined && pausedUntil === undefined)
       return bad(c, 'Nothing to change.')
     const updated = await c
       .get('db')
       .prepare(
-        `UPDATE kids SET name = COALESCE(?, name), color = COALESCE(?, color)
+        `UPDATE kids SET name = COALESCE(?, name), color = COALESCE(?, color),
+          paused_until = COALESCE(?, paused_until)
         WHERE id = ? AND owner_sub = ? RETURNING id`,
       )
-      .bind(name ?? null, color ?? null, c.req.param('id'), c.get('user').sub)
+      .bind(
+        name ?? null,
+        color ?? null,
+        pausedUntil ?? null,
+        c.req.param('id'),
+        c.get('user').sub,
+      )
       .first()
     return updated ? fresh(c) : c.json({ error: 'Kid not found.' }, 404)
   })
@@ -945,7 +1009,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
   /** A kid (or a parent) says the job is done. Coins are only paid on approval. */
   app.post('/api/app/chores/:id/complete', async (c) => {
     const body = readBody(await c.req.json().catch(() => null))
-    if (!body || !onlyKeys(body, ['kidId']))
+    if (!body || !onlyKeys(body, ['kidId', 'photo']))
       return bad(c, 'Say which kid did the chore.')
     const kidId = readId(body.kidId)
     if (!kidId) return bad(c, 'Say which kid did the chore.')
@@ -971,6 +1035,21 @@ export function createApp(authenticate: Authenticate = currentUser) {
       return bad(c, 'That kid could not be found.')
     if (chore.kid_id && chore.kid_id !== kidId)
       return bad(c, 'That chore belongs to someone else.')
+    // A break rests the whole board for one kid, so nothing piles up while
+    // the family is away.
+    const kidRow = await db
+      .prepare('SELECT paused_until FROM kids WHERE id = ? AND owner_sub = ?')
+      .bind(kidId, owner)
+      .first<{ paused_until: number }>()
+    if (Number(kidRow?.paused_until ?? 0) > Date.now())
+      return bad(c, 'The chores are on a break. A grown-up can start them again.')
+    // Days and weeks follow the house clock, not a rolling 24 hours.
+    const setting = await db
+      .prepare('SELECT timezone, week_start FROM settings WHERE owner_sub = ?')
+      .bind(owner)
+      .first<{ timezone: string | null; week_start: number | null }>()
+    const offset = tzOffsetMinutes(setting?.timezone || 'UTC', Date.now())
+    const weekStart = Number(setting?.week_start ?? 1)
     // A scheduled chore pays once per period, agreed when it was set up.
     const recurrence = chore.recurrence as Recurrence
     if (recurrence !== 'anytime') {
@@ -984,7 +1063,12 @@ export function createApp(authenticate: Authenticate = currentUser) {
       const lastAt = paid?.last_at ? Number(paid.last_at) : null
       if (lastAt && recurrence === 'once')
         return bad(c, 'That chore is already finished.')
-      const nextAt = lastAt ? nextDueAt(lastAt, recurrence) : null
+      const nextAt = lastAt
+        ? nextDueAt(lastAt, recurrence, {
+            offsetMinutes: offset,
+            weekStart,
+          })
+        : null
       if (nextAt && nextAt > Date.now())
         return bad(c, `That chore is done again ${whenPhrase(nextAt - Date.now())}.`)
     }
@@ -1017,19 +1101,33 @@ export function createApp(authenticate: Authenticate = currentUser) {
             : 'The timer still has less than a minute to go.',
         )
     }
+    const photo = readPhoto(body.photo)
+    if (body.photo !== undefined && body.photo !== null && !photo)
+      return bad(c, 'Send a photo under 700 KB as a JPEG, PNG or WebP.')
+    const completionId = crypto.randomUUID()
+    let photoKey: string | null = null
+    if (photo) {
+      if (!c.env.FILES)
+        return bad(c, 'Photos are not set up on this board yet.')
+      photoKey = `p/${owner}/${completionId}`
+      await c.env.FILES.put(photoKey, photo.bytes, {
+        httpMetadata: { contentType: photo.type },
+      })
+    }
     const statements = [
       db
         .prepare(
-          `INSERT INTO completions (id, owner_sub, chore_id, kid_id, title, coins, status, created_at, decided_at)
-          VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, NULL)`,
+          `INSERT INTO completions (id, owner_sub, chore_id, kid_id, title, coins, status, photo_key, created_at, decided_at)
+          VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL)`,
         )
         .bind(
-          crypto.randomUUID(),
+          completionId,
           owner,
           chore.id,
           kidId,
           chore.title,
           chore.coins,
+          photoKey,
           Date.now(),
         ),
       db
@@ -1134,7 +1232,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
 
   app.post('/api/app/rewards', async (c) => {
     const body = readBody(await c.req.json().catch(() => null))
-    if (!body || !onlyKeys(body, ['title', 'emoji', 'cost']))
+    if (!body || !onlyKeys(body, ['title', 'emoji', 'cost', 'perMonth']))
       return bad(c, 'Send a reward name and its r-coin cost.')
     const title = readText(body.title, 60)
     if (!title) return bad(c, 'A reward name needs 1 to 60 characters.')
@@ -1143,11 +1241,14 @@ export function createApp(authenticate: Authenticate = currentUser) {
     const cost = readInt(body.cost, 1, MAX_COST)
     if (cost === null)
       return bad(c, `Set the reward cost between 1 and ${MAX_COST} r-coins.`)
+    const perMonth = readLimit(body.perMonth)
+    if (perMonth === null)
+      return bad(c, 'A monthly limit is 0 (no limit) to 31 a month.')
     await c
       .get('db')
       .prepare(
-        `INSERT INTO rewards (id, owner_sub, title, emoji, cost, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO rewards (id, owner_sub, title, emoji, cost, per_month, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         crypto.randomUUID(),
@@ -1155,6 +1256,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
         title,
         emoji,
         cost,
+        perMonth ?? 0,
         Date.now(),
       )
       .run()
@@ -1163,8 +1265,8 @@ export function createApp(authenticate: Authenticate = currentUser) {
 
   app.patch('/api/app/rewards/:id', async (c) => {
     const body = readBody(await c.req.json().catch(() => null))
-    if (!body || !onlyKeys(body, ['title', 'emoji', 'cost']))
-      return bad(c, 'Only the name, emoji and cost can be changed.')
+    if (!body || !onlyKeys(body, ['title', 'emoji', 'cost', 'perMonth']))
+      return bad(c, 'Only the name, emoji, cost and limit can be changed.')
     const title = body.title === undefined ? undefined : readText(body.title, 60)
     if (title === null) return bad(c, 'A reward name needs 1 to 60 characters.')
     const emoji = body.emoji === undefined ? undefined : readNote(body.emoji, 8)
@@ -1172,19 +1274,28 @@ export function createApp(authenticate: Authenticate = currentUser) {
     const cost = body.cost === undefined ? undefined : readInt(body.cost, 1, MAX_COST)
     if (cost === null)
       return bad(c, `Set the reward cost between 1 and ${MAX_COST} r-coins.`)
-    if (title === undefined && emoji === undefined && cost === undefined)
+    const perMonth = readLimit(body.perMonth)
+    if (perMonth === null)
+      return bad(c, 'A monthly limit is 0 (no limit) to 31 a month.')
+    if (
+      title === undefined &&
+      emoji === undefined &&
+      cost === undefined &&
+      perMonth === undefined
+    )
       return bad(c, 'Nothing to change.')
     const updated = await c
       .get('db')
       .prepare(
         `UPDATE rewards SET title = COALESCE(?, title), emoji = COALESCE(?, emoji),
-          cost = COALESCE(?, cost)
+          cost = COALESCE(?, cost), per_month = COALESCE(?, per_month)
         WHERE id = ? AND owner_sub = ? RETURNING id`,
       )
       .bind(
         title ?? null,
         emoji ?? null,
         cost ?? null,
+        perMonth ?? null,
         c.req.param('id'),
         c.get('user').sub,
       )
@@ -1222,10 +1333,16 @@ export function createApp(authenticate: Authenticate = currentUser) {
     const owner = c.get('user').sub
     const reward = await db
       .prepare(
-        'SELECT id, title, emoji, cost FROM rewards WHERE id = ? AND owner_sub = ?',
+        'SELECT id, title, emoji, cost, per_month FROM rewards WHERE id = ? AND owner_sub = ?',
       )
       .bind(c.req.param('id'), owner)
-      .first<{ id: string; title: string; emoji: string; cost: number }>()
+      .first<{
+        id: string
+        title: string
+        emoji: string
+        cost: number
+        per_month: number
+      }>()
     if (!reward) return c.json({ error: 'Reward not found.' }, 404)
     if (!(await ownsKid(db, owner, kidId)))
       return bad(c, 'That kid could not be found.')
@@ -1235,6 +1352,27 @@ export function createApp(authenticate: Authenticate = currentUser) {
         c,
         `That reward costs ${reward.cost} r-coins but this kid has ${balance}.`,
       )
+    // A monthly allowance stops "one more film night" from becoming five.
+    if (reward.per_month > 0) {
+      const setting = await db
+        .prepare('SELECT timezone FROM settings WHERE owner_sub = ?')
+        .bind(owner)
+        .first<{ timezone: string | null }>()
+      const offset = tzOffsetMinutes(setting?.timezone || 'UTC', Date.now())
+      const used = await db
+        .prepare(
+          `SELECT COUNT(*) AS total FROM redemptions
+          WHERE owner_sub = ? AND reward_id = ? AND kid_id = ?
+            AND status IN ('pending', 'approved') AND created_at >= ?`,
+        )
+        .bind(owner, reward.id, kidId, monthStart(Date.now(), offset))
+        .first<{ total: number }>()
+      if ((used?.total ?? 0) >= reward.per_month)
+        return bad(
+          c,
+          `That reward is limited to ${reward.per_month} a month, and this one is used up.`,
+        )
+    }
     const waiting = await db
       .prepare(
         `SELECT id FROM redemptions
@@ -1438,6 +1576,321 @@ export function createApp(authenticate: Authenticate = currentUser) {
         .bind(owner, owner),
     ])
     return fresh(c)
+  })
+
+  // ----------------------------------------------------------- house clock
+
+  /** The calendar the board counts days and weeks in. */
+  app.patch('/api/app/settings', async (c) => {
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['timezone', 'weekStart']))
+      return bad(c, 'Send a timezone and the first day of the week.')
+    const timezone =
+      body.timezone === undefined ? undefined : readText(body.timezone, 60)
+    if (timezone === null) return bad(c, 'Pick a timezone like Europe/London.')
+    if (timezone !== undefined) {
+      try {
+        new Intl.DateTimeFormat('en-US', { timeZone: timezone }).format(
+          new Date(),
+        )
+      } catch {
+        return bad(c, 'Pick a timezone like Europe/London.')
+      }
+    }
+    const weekStart =
+      body.weekStart === undefined ? undefined : readInt(body.weekStart, 0, 6)
+    if (weekStart === null)
+      return bad(c, 'Pick the day of the week that starts the week.')
+    if (timezone === undefined && weekStart === undefined)
+      return bad(c, 'Nothing to change.')
+    const db = c.get('db')
+    const owner = c.get('user').sub
+    await db
+      .prepare('INSERT OR IGNORE INTO settings (owner_sub, seeded_at) VALUES (?, ?)')
+      .bind(owner, Date.now())
+      .run()
+    await db
+      .prepare(
+        `UPDATE settings SET timezone = COALESCE(?, timezone),
+          week_start = COALESCE(?, week_start) WHERE owner_sub = ?`,
+      )
+      .bind(timezone ?? null, weekStart ?? null, owner)
+      .run()
+    return fresh(c)
+  })
+
+  /** A second grown-up on the same board, invited by a parent. */
+  app.post('/api/app/parents', async (c) => {
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['name', 'login']))
+      return bad(c, 'Send a name and a login for the other grown-up.')
+    const name = readText(body.name, 40)
+    if (!name) return bad(c, 'A name needs 1 to 40 characters.')
+    const login = normalizeLogin(body.login)
+    if (!login)
+      return bad(c, 'A login needs 3 to 40 letters, numbers, dots or dashes.')
+    if (login === adminLoginName(c.env))
+      return bad(c, 'That login belongs to the app admin.')
+    const db = c.get('db')
+    const owner = c.get('user').sub
+    const clash = await accountByLogin(db, login)
+    if (clash) return bad(c, 'That login is already used by someone else.')
+    const count = await db
+      .prepare(
+        `SELECT COUNT(*) AS total FROM accounts WHERE household_id = ? AND role = 'parent'`,
+      )
+      .bind(owner)
+      .first<{ total: number }>()
+    if ((count?.total ?? 0) >= MAX_GROWN_UPS)
+      return bad(c, `A board can have up to ${MAX_GROWN_UPS} grown-ups.`)
+    await ensureHousehold(db, owner, c.get('user').name)
+    const password = temporaryPassword()
+    const id = crypto.randomUUID()
+    await db
+      .prepare(
+        `INSERT INTO accounts (id, household_id, role, login, name, password_hash, kid_id, must_reset, disabled, last_login_at, created_at)
+        VALUES (?, ?, 'parent', ?, ?, ?, NULL, 1, 0, NULL, ?)`,
+      )
+      .bind(id, owner, login, name, await hashSecret(password), Date.now())
+      .run()
+    return c.json({ parent: { id, name, login }, tempPassword: password })
+  })
+
+  // ----------------------------------------------------------------- goals
+
+  /** One goal at a time: setting a new one replaces the last. */
+  app.post('/api/app/goals', async (c) => {
+    const body = readBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['kidId', 'title', 'target']))
+      return bad(c, 'Say who is saving, for what, and how much it costs.')
+    const kidId = readId(body.kidId)
+    if (!kidId) return bad(c, 'Say which kid is saving.')
+    if (!canTouchKid(c.get('user'), kidId)) return c.json(NOT_YOURS, 403)
+    const title = readText(body.title, 60)
+    if (!title) return bad(c, 'A goal name needs 1 to 60 characters.')
+    const target = readInt(body.target, 1, MAX_COST)
+    if (target === null)
+      return bad(c, `Set the goal between 1 and ${MAX_COST} r-coins.`)
+    const db = c.get('db')
+    const owner = c.get('user').sub
+    if (!(await ownsKid(db, owner, kidId)))
+      return bad(c, 'That kid could not be found.')
+    await db.batch([
+      db
+        .prepare('DELETE FROM goals WHERE owner_sub = ? AND kid_id = ?')
+        .bind(owner, kidId),
+      db
+        .prepare(
+          `INSERT INTO goals (id, owner_sub, kid_id, title, target, created_at, done_at)
+          VALUES (?, ?, ?, ?, ?, ?, NULL)`,
+        )
+        .bind(crypto.randomUUID(), owner, kidId, title, target, Date.now()),
+    ])
+    return fresh(c)
+  })
+
+  app.delete('/api/app/goals/:id', async (c) => {
+    const db = c.get('db')
+    const owner = c.get('user').sub
+    const row = await db
+      .prepare('SELECT kid_id FROM goals WHERE id = ? AND owner_sub = ?')
+      .bind(c.req.param('id'), owner)
+      .first<{ kid_id: string }>()
+    if (!row) return c.json({ error: 'Goal not found.' }, 404)
+    if (!canTouchKid(c.get('user'), row.kid_id)) return c.json(NOT_YOURS, 403)
+    await db
+      .prepare('DELETE FROM goals WHERE id = ? AND owner_sub = ?')
+      .bind(c.req.param('id'), owner)
+      .run()
+    return fresh(c)
+  })
+
+  // ---------------------------------------------------------- undo a payout
+
+  /** A mistaken approval is reversed by an entry, never by editing history. */
+  app.post('/api/app/completions/:id/undo', async (c) => {
+    const db = c.get('db')
+    const owner = c.get('user').sub
+    const id = c.req.param('id')
+    const row = await db
+      .prepare(
+        `SELECT id, kid_id, title, coins FROM completions
+        WHERE id = ? AND owner_sub = ? AND status = 'approved'`,
+      )
+      .bind(id, owner)
+      .first<{ id: string; kid_id: string; title: string; coins: number }>()
+    if (!row)
+      return c.json({ error: 'That payout is no longer there to undo.' }, 404)
+    const now = Date.now()
+    const changed = await db.batch([
+      db
+        .prepare(
+          `UPDATE completions SET status = 'rejected', decided_at = ?
+          WHERE id = ? AND owner_sub = ? AND status = 'approved'`,
+        )
+        .bind(now, id, owner),
+      db
+        .prepare(
+          `INSERT INTO ledger (id, owner_sub, kid_id, amount, kind, reason, created_at)
+          SELECT 'undo-' || id, owner_sub, kid_id, -coins, 'adjust', 'Undo: ' || title, ?
+          FROM completions WHERE id = ? AND owner_sub = ? AND status = 'rejected'`,
+        )
+        .bind(now, id, owner),
+    ])
+    return changed[0]?.meta?.changes ? fresh(c) : c.json({ error: 'Nothing to undo.' }, 404)
+  })
+
+  app.post('/api/app/redemptions/:id/undo', async (c) => {
+    const db = c.get('db')
+    const owner = c.get('user').sub
+    const id = c.req.param('id')
+    const row = await db
+      .prepare(
+        `SELECT id, title, cost FROM redemptions
+        WHERE id = ? AND owner_sub = ? AND status = 'approved'`,
+      )
+      .bind(id, owner)
+      .first<{ id: string; title: string; cost: number }>()
+    if (!row)
+      return c.json({ error: 'That reward is no longer there to undo.' }, 404)
+    const now = Date.now()
+    const changed = await db.batch([
+      db
+        .prepare(
+          `UPDATE redemptions SET status = 'rejected', decided_at = ?
+          WHERE id = ? AND owner_sub = ? AND status = 'approved'`,
+        )
+        .bind(now, id, owner),
+      db
+        .prepare(
+          `INSERT INTO ledger (id, owner_sub, kid_id, amount, kind, reason, created_at)
+          SELECT 'undo-' || id, owner_sub, kid_id, cost, 'adjust', 'Undo: ' || title, ?
+          FROM redemptions WHERE id = ? AND owner_sub = ? AND status = 'rejected'`,
+        )
+        .bind(now, id, owner),
+    ])
+    return changed[0]?.meta?.changes ? fresh(c) : c.json({ error: 'Nothing to undo.' }, 404)
+  })
+
+  // --------------------------------------------------------------- history
+
+  type HistoryRow = {
+    id: string
+    kid_id: string
+    amount: number
+    kind: string
+    reason: string
+    created_at: number
+  }
+  const historyQuery = (c: Context<AppContext>) => {
+    const filters = ['owner_sub = ?']
+    const params: unknown[] = [c.get('user').sub]
+    const kidId = readId(c.req.query('kid') ?? '')
+    if (kidId) {
+      filters.push('kid_id = ?')
+      params.push(kidId)
+    }
+    const kind = c.req.query('kind') ?? ''
+    if (kind === 'earn' || kind === 'spend' || kind === 'adjust') {
+      filters.push('kind = ?')
+      params.push(kind)
+    }
+    const from = Number(c.req.query('from') ?? '')
+    if (Number.isFinite(from) && from > 0) {
+      filters.push('created_at >= ?')
+      params.push(from)
+    }
+    const to = Number(c.req.query('to') ?? '')
+    if (Number.isFinite(to) && to > 0) {
+      filters.push('created_at <= ?')
+      params.push(to)
+    }
+    return { where: filters.join(' AND '), params }
+  }
+  const historyRows = async (c: Context<AppContext>) => {
+    const { where, params } = historyQuery(c)
+    const result = await c
+      .get('db')
+      .prepare(
+        `SELECT id, kid_id, amount, kind, reason, created_at FROM ledger
+        WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT 300`,
+      )
+      .bind(...params)
+      .all<HistoryRow>()
+    return ((result.results ?? []) as HistoryRow[]).map((row) => ({
+      id: row.id,
+      kidId: row.kid_id,
+      amount: row.amount,
+      kind:
+        row.kind === 'spend'
+          ? ('spend' as const)
+          : row.kind === 'adjust'
+            ? ('adjust' as const)
+            : ('earn' as const),
+      reason: row.reason,
+      createdAt: row.created_at,
+    }))
+  }
+
+  app.get('/api/app/history', async (c) => {
+    return c.json({ entries: await historyRows(c) })
+  })
+
+  app.get('/api/app/history.csv', async (c) => {
+    const entries = await historyRows(c)
+    const kids = await c
+      .get('db')
+      .prepare('SELECT id, name FROM kids WHERE owner_sub = ?')
+      .bind(c.get('user').sub)
+      .all<{ id: string; name: string }>()
+    const names = new Map(
+      ((kids.results ?? []) as { id: string; name: string }[]).map(
+        (row) => [row.id, row.name] as const,
+      ),
+    )
+    const lines = [
+      'date,kid,r-coins,kind,reason',
+      ...entries.map((entry) =>
+        [
+          new Date(entry.createdAt).toISOString(),
+          csvCell(names.get(entry.kidId) ?? 'unknown'),
+          String(entry.amount),
+          entry.kind,
+          csvCell(entry.reason),
+        ].join(','),
+      ),
+    ]
+    return c.body(lines.join('\r\n'), 200, {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="r-coin-history.csv"',
+    })
+  })
+
+  // ---------------------------------------------------------------- photos
+
+  /** Only this household may see a claim photo, and only for its own kid. */
+  app.get('/api/app/photos/:id', async (c) => {
+    const db = c.get('db')
+    const owner = c.get('user').sub
+    const row = await db
+      .prepare(
+        'SELECT kid_id, photo_key FROM completions WHERE id = ? AND owner_sub = ?',
+      )
+      .bind(c.req.param('id'), owner)
+      .first<{ kid_id: string; photo_key: string | null }>()
+    if (!row?.photo_key)
+      return c.json({ error: 'No photo with that claim.' }, 404)
+    if (!canTouchKid(c.get('user'), row.kid_id)) return c.json(NOT_YOURS, 403)
+    if (!c.env.FILES)
+      return c.json({ error: 'Photos are not set up on this board.' }, 503)
+    const object = await c.env.FILES.get(row.photo_key)
+    if (!object) return c.json({ error: 'That photo is gone.' }, 404)
+    return new Response(object.body, {
+      headers: {
+        'Content-Type': object.httpMetadata?.contentType || 'image/jpeg',
+        'Cache-Control': 'private, max-age=600',
+      },
+    })
   })
 
   app.notFound((c) =>
