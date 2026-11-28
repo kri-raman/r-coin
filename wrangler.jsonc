@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "web-app",
+  "name": "r-coin",
   "main": "src/worker/index.ts",
   "compatibility_date": "2026-11-11",
   // A CI deploy runs `wrangler deploy` on a fresh clone with no dist/ yet, so
